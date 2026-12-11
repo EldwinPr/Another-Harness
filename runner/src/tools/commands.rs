@@ -202,8 +202,9 @@ fn free_stage(words: &[String]) -> bool {
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match name.as_str() {
-        "ls" | "cat" | "head" | "tail" | "wc" | "mkdir" | "du" | "diff" | "cmp" | "stat"
-        | "basename" | "dirname" | "cut" | "nl" => args.iter().all(|a| path_ok(a)),
+        "ls" | "cat" | "head" | "wc" | "mkdir" | "du" | "diff" | "cmp" | "stat" | "basename"
+        | "dirname" | "cut" | "nl" => args.iter().all(|a| path_ok(a)),
+        "tail" => tail_ok(&args),
         // Reads standard input only: its words are characters, not paths.
         "tr" => args.iter().all(|a| !a.starts_with('/') || a.len() == 1),
         // A bare `cd` goes to $HOME and `cd -` to the old directory: both leave the folder.
@@ -351,6 +352,24 @@ fn find_ok(args: &[&str]) -> bool {
         "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
     ];
     args.iter().all(|a| !ACTIONS.contains(a) && path_ok(a))
+}
+
+/// `tail` prints the end of a file and ends, unless it follows one (`-f`/`-F`/`--follow`),
+/// which never ends on its own. Any `f` or `F` in a short-flag cluster (`-fn 5`) refuses too,
+/// as do `--follow`/`--retry` in any abbreviated long form.
+fn tail_ok(args: &[&str]) -> bool {
+    args.iter().all(|arg| {
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            let follows =
+                !name.is_empty() && ("follow".starts_with(name) || "retry".starts_with(name));
+            !follows && path_ok(arg)
+        } else if arg.starts_with('-') && arg.len() > 1 {
+            !arg[1..].chars().any(|c| matches!(c, 'f' | 'F')) && path_ok(arg)
+        } else {
+            path_ok(arg)
+        }
+    })
 }
 
 /// `sed` only as `sed -n '<addr[,addr]>p' [files]`, which prints lines and edits nothing.
@@ -756,6 +775,29 @@ mod tests {
             "sed -n '/x' a",
             "sed -n '/x/p' /etc/passwd",
             "sed -n '/[/]p' a.txt",
+        ] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
+    }
+
+    #[test]
+    fn tail_that_only_prints_the_end_is_free_and_following_forms_ask() {
+        for command in [
+            "tail -40 log",
+            "tail -n 40 log",
+            "tail log",
+            "head -n 5 log",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in [
+            "tail -f log",
+            "tail -F log",
+            "tail --follow log",
+            "tail --follow=name log",
+            "tail --follow=descriptor log",
+            "tail --retry log",
+            "tail -fn 5 log",
         ] {
             assert!(!is_free(command), "should ask: {command:?}");
         }
