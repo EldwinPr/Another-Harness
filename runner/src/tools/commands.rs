@@ -11,7 +11,7 @@
 pub const FREE_COMMANDS: &[&str] = &[
     "ls", "cd", "pwd", "echo", "mkdir", "sleep", "pgrep", "cat", "head", "tail", "wc", "du",
     "grep", "find", "sed", "sort", "uniq", "printf", "node", "python", "python3", "git", "which",
-    "diff", "cmp", "stat", "basename", "dirname", "cut", "nl", "tr",
+    "diff", "cmp", "stat", "basename", "dirname", "cut", "nl", "tr", "ps", "env",
 ];
 
 /// Commands whose job is to run other commands (or code). "Always allow" is never offered for
@@ -203,7 +203,7 @@ fn free_stage(words: &[String]) -> bool {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match name.as_str() {
         "ls" | "cat" | "head" | "wc" | "mkdir" | "du" | "diff" | "cmp" | "stat" | "basename"
-        | "dirname" | "cut" | "nl" => args.iter().all(|a| path_ok(a)),
+        | "dirname" | "cut" | "nl" | "ps" => args.iter().all(|a| path_ok(a)),
         "tail" => tail_ok(&args),
         // Reads standard input only: its words are characters, not paths.
         "tr" => args.iter().all(|a| !a.starts_with('/') || a.len() == 1),
@@ -211,6 +211,17 @@ fn free_stage(words: &[String]) -> bool {
         "cd" => matches!(args.as_slice(), [dir] if !dir.starts_with('-') && path_ok(dir)),
         "pwd" => args.iter().all(|a| matches!(*a, "-L" | "-P")),
         "echo" | "pgrep" | "printf" => true,
+        // Bare only: any argument would run a command (`env FOO=1 rm x`).
+        "env" => args.is_empty(),
+        // Looks a program name up: `-v`/`-V` followed by one or more plain names (no path, no flag).
+        // `command` stays out of FREE_COMMANDS and in RUNS_OTHER_COMMANDS, so "always" is exact-only.
+        "command" => {
+            args.len() >= 2
+                && matches!(args[0], "-v" | "-V")
+                && args[1..]
+                    .iter()
+                    .all(|name| !name.is_empty() && !name.starts_with('-') && !name.contains('/'))
+        }
         // Looks a program name up on PATH: plain names, no flags, and never a path.
         "which" => !args.is_empty() && args.iter().all(|a| !a.starts_with('-') && !a.contains('/')),
         "sort" => sort_ok(&args),
@@ -801,6 +812,35 @@ mod tests {
         ] {
             assert!(!is_free(command), "should ask: {command:?}");
         }
+    }
+
+    #[test]
+    fn ps_bare_env_and_command_dash_v_are_free_and_running_forms_ask() {
+        for command in [
+            "ps",
+            "ps aux",
+            "ps -ef",
+            "env",
+            "command -v node npm chromium",
+            "command -V cargo",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in [
+            "ps /etc/passwd",
+            "env sh",
+            "env -i sh",
+            "env FOO=1 rm x",
+            "command sh",
+            "command -v /etc/passwd",
+            "command -v -a node",
+            "command",
+        ] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
+        // `command` runs the lookup it is given, so "always" covers this exact line only.
+        let (id, _) = always_for("command -v node").expect("an always key");
+        assert_eq!(id, "bash-exact:command -v node");
     }
 
     #[test]
