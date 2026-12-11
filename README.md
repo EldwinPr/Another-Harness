@@ -265,9 +265,9 @@ each tool set to ask, run free or be off.
 [Releases page](https://github.com/EldwinPr/Another-Harness/releases):
 
 ```bash
-sudo apt install ./aharness_0.1.0-1_amd64.deb     # Debian, Ubuntu
-sudo dnf install ./aharness-0.1.0-1.x86_64.rpm    # Fedora, RHEL
-tar xzf aharness-v0.1.0-linux-x86_64.tar.gz       # or just unpack and run ./aharness
+sudo apt install ./aharness_0.2.0-1_amd64.deb     # Debian, Ubuntu
+sudo dnf install ./aharness-0.2.0-1.x86_64.rpm    # Fedora, RHEL
+tar xzf aharness-v0.2.0-linux-x86_64.tar.gz       # or just unpack and run ./aharness
 ```
 
 Then run `aharness` in any folder (`aharness --serve` opens the local web page; `aharness --mcp-serve` is the MCP server). Check the download against `SHA256SUMS`. Windows is not

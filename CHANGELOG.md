@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+- Fewer bash approvals: `sed -n` with regex addresses, `ps`, bare `env` and `command -v` run
+  without asking; `ls` runs without asking anywhere; a relative `cd` is free, with path
+  operands after climbing out of the folder still asking; `tail -f`/`-F`/`--follow` now ask.
+  "Always" for an outside path covers that exact command for the session only.
+- Prompt input: pasted text keeps its line breaks (bracketed paste), Shift-Enter breaks the
+  line instead of sending, and Enter sends on CR and LF terminals alike.
+- The working box shows the current stage (`thinking…`, `running <tool>…`) with elapsed time;
+  `/subagent` with no task offers a profile picker; bash call lines say `(free)` or
+  `(asks first)`; an approved bash result tells the model it was approved.
+- Token figures show the cache-hit percentage (`51,837 in (98%)`) in the full and short forms.
+- Refreshing a provider's models also deletes fetched models the router no longer lists
+  (hand-added, default and owner-deleted models are kept), and reports the removed count.
+
 ## 0.1.0
 
 First release. Early software: the author's daily tool, with a large test suite (1,000+ tests, none
