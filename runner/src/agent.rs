@@ -1927,7 +1927,9 @@ impl Agent {
             .map_err(|why| format!("{name} cannot be used: {why}"))
     }
 
-    /// Asks a saved provider's router for its models and stores the ones not seen before.
+    /// Asks a saved provider's router for its models, stores the ones not seen before, and
+    /// removes fetched models the router no longer lists (hand-added, default and
+    /// owner-hidden models stay).
     pub fn refresh_models(&mut self, name: &str) -> Result<MergeReport, String> {
         let def = self.provider_def(name)?;
         let catalog = self.catalog.as_ref().ok_or(NO_SWITCHING)?;
@@ -2225,6 +2227,20 @@ impl Agent {
         use crate::subagent::{self, MAX_PER_MESSAGE};
         let args = match subagent::parse(&call.arguments) {
             Ok(args) => args,
+            Err(why) if why == "error: no profile given" => {
+                let names: Vec<String> = self
+                    .profile_choices()
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                if names.is_empty() {
+                    return why;
+                }
+                return format!(
+                    "error: no profile given; the profiles are: {}; a profile is a coder only when approval mode is auto and it may use file tools, otherwise a reader",
+                    names.join(", ")
+                );
+            }
             Err(why) => return why,
         };
         if self.delegations >= MAX_PER_MESSAGE {
@@ -2364,7 +2380,7 @@ impl Agent {
         else {
             let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
             return Err(format!(
-                "error: no profile named {}; the profiles are: {}",
+                "error: no profile named {}; the profiles are: {}; a profile is a coder only when approval mode is auto and it may use file tools, otherwise a reader",
                 profile.trim(),
                 names.join(", ")
             ));
@@ -2486,6 +2502,36 @@ impl Agent {
             .set_session_tools(id, tools.as_deref())
             .map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    /// The profiles a subagent can run under, with the kind each would start as now: a coder
+    /// (may change files) only in auto approval, not planning, with file tools allowed;
+    /// otherwise a reader. For the `/subagent` picker and for `delegate` errors.
+    pub fn profile_choices(&self) -> Vec<(String, String)> {
+        let Some(stored) = &self.stored else {
+            return Vec::new();
+        };
+        let Ok(profiles) = stored.store.list_profiles() else {
+            return Vec::new();
+        };
+        profiles
+            .iter()
+            .map(|profile| {
+                let allows_files = profile.tools.as_ref().is_none_or(|list| {
+                    list.iter()
+                        .any(|n| crate::subagent::FILE_TOOLS.contains(&n.as_str()))
+                });
+                let kind = if self.approval.mode() == Mode::Auto
+                    && !self.approval.planning()
+                    && allows_files
+                {
+                    "coder"
+                } else {
+                    "reader"
+                };
+                (profile.name.clone(), kind.to_owned())
+            })
+            .collect()
     }
 
     /// `/subagent [profile] task` (issue 35): starts a subagent on a thread of its own and returns

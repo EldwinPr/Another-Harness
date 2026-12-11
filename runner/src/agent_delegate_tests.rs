@@ -124,7 +124,28 @@ fn an_unknown_profile_is_answered_with_the_profiles_there_are() {
     assert!(h.child_seen.borrow().is_empty(), "no subagent was started");
     assert_eq!(
         last_content(&json(&h.main_seen.borrow()[1])),
-        "error: no profile named nope; the profiles are: builder, default, planner"
+        "error: no profile named nope; the profiles are: builder, default, planner; a profile is a coder only when approval mode is auto and it may use file tools, otherwise a reader"
+    );
+}
+
+#[test]
+fn a_delegate_without_a_profile_is_answered_with_the_profiles_there_are() {
+    let dir = Scratch::new("delegate-no-profile");
+    let (mut agent, h) = setup(
+        &dir,
+        vec![
+            ScriptedProvider::tool_call("d1", "delegate", r#"{"task":"x"}"#),
+            ScriptedProvider::text("ok"),
+        ],
+        vec![],
+    );
+    agent.send("go", &mut NoObserver);
+    assert!(h.child_seen.borrow().is_empty(), "no subagent was started");
+    let answered = last_content(&json(&h.main_seen.borrow()[1]));
+    assert!(
+        answered
+            .starts_with("error: no profile given; the profiles are: builder, default, planner"),
+        "{answered}"
     );
 }
 

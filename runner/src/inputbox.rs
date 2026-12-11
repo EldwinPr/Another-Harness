@@ -16,6 +16,10 @@
 //! is cleared and the prompt is printed again. After Enter the prompt is erased and what was typed
 //! is printed as a line of its own; while the model works a prompt with `working…` stays at the
 //! bottom and the output scrolls above it.
+//! Enter (CR or LF, as the terminal sends it) sends; Shift-Enter puts a line break in the text
+//! instead where the terminal sends it distinctly, and so does every line break inside a pasted
+//! text (bracketed paste when the terminal offers it), so a pasted message keeps its lines and
+//! is sent only by the Enter after it.
 //! Each character counts as one column (wide characters are not measured).
 
 use std::io::{BufRead, Write};
@@ -78,17 +82,39 @@ const PROMPT_WIDTH: usize = 2;
 pub fn wrap(chars: &[char], inner: usize) -> Vec<(usize, usize)> {
     let mut rows = Vec::new();
     let mut start = 0;
-    while chars.len() - start >= inner {
-        let window = &chars[start..start + inner];
-        let end = match window.iter().rposition(|&c| c == ' ') {
-            Some(i) if i > 0 => start + i + 1,
-            _ => start + inner,
-        };
-        rows.push((start, end));
-        start = end;
+    // A line break in the text ends its row, then wrapping continues on the next segment.
+    while start < chars.len() {
+        let segment_end = chars[start..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(chars.len(), |at| start + at + 1);
+        let mut from = start;
+        while segment_end - from >= inner {
+            let window = &chars[from..from + inner];
+            let end = match window.iter().rposition(|&c| c == ' ') {
+                Some(i) if i > 0 => from + i + 1,
+                _ => from + inner,
+            };
+            rows.push((from, end));
+            from = end;
+        }
+        rows.push((from, segment_end));
+        start = segment_end;
     }
-    rows.push((start, chars.len()));
-    rows
+    // Text ending in a line break leaves the cursor a row of its own to sit on.
+    if chars.last() == Some(&'\n') {
+        rows.push((chars.len(), chars.len()));
+    }
+    if rows.is_empty() {
+        rows.push((0, 0));
+    }
+    // An empty row in the middle (a break that exactly filled its row) shows nothing.
+    let last = rows.len() - 1;
+    rows.into_iter()
+        .enumerate()
+        .filter(|(i, row)| row.0 != row.1 || *i == last)
+        .map(|(_, row)| row)
+        .collect()
 }
 
 /// The row and column of the cursor at `cursor` in the rows of [`wrap`]: the last row that starts at
@@ -150,7 +176,12 @@ pub fn frame(
 
     let mut lines = vec![style.cyan(&"─".repeat(width))];
     for (row, &(start, end)) in rows.iter().enumerate().skip(*scroll).take(visible) {
-        let text: String = chars[start..end].iter().collect();
+        // The break that ends the row is not drawn on it.
+        let text: String = chars[start..end]
+            .iter()
+            .copied()
+            .filter(|c| !matches!(c, '\n' | '\r'))
+            .collect();
         lines.push(if row == 0 {
             format!("{}{text}", style.cyan(PROMPT))
         } else {
@@ -286,6 +317,10 @@ pub fn read_boxed_waking<R: BufRead, W: Write>(
     // True while more bytes are waiting after the key just read: a paste, which is drawn once at
     // its end instead of once per character.
     let mut pasting = false;
+    // Inside a bracketed paste: line breaks are text, not a send.
+    let mut in_paste = false;
+    // The last break inserted in a paste came from CR, so a following LF is the same break.
+    let mut cr_break = false;
     // The screen is behind the line (a draw was skipped for a paste).
     let mut stale: bool;
     let (mut last_empty, mut quick) = (Instant::now(), 0u32);
@@ -393,12 +428,42 @@ pub fn read_boxed_waking<R: BufRead, W: Write>(
             break None;
         };
         pasting = more;
+        match edit {
+            Edit::PasteStart => {
+                in_paste = true;
+                cr_break = false;
+                continue;
+            }
+            Edit::PasteEnd => {
+                in_paste = false;
+                cr_break = false;
+                continue;
+            }
+            _ => {}
+        }
+        if in_paste && matches!(edit, Edit::Enter | Edit::LineFeed | Edit::Newline) {
+            // A CR break swallows the LF that completes its CRLF pair.
+            if cr_break && edit == Edit::LineFeed {
+                cr_break = false;
+                continue;
+            }
+            cr_break = edit == Edit::Enter;
+            edit = Edit::Newline;
+        } else {
+            cr_break = false;
+            // Outside a paste a line feed is the Enter key on terminals that send LF for it.
+            if edit == Edit::LineFeed {
+                edit = Edit::Enter;
+            }
+        }
         // A command that is already complete is sent as it is; only a part of one is completed.
         let complete = command
             .as_ref()
             .is_some_and(|(_, typed)| commands.iter().any(|c| c == typed));
         let taking = !(complete && edit == Edit::Enter);
-        if let (Some((start, _)), false, true) = (&word, choices.is_empty(), taking) {
+        if let (Some((start, _)), false, true) = (&word, choices.is_empty(), taking)
+            && !in_paste
+        {
             match edit {
                 Edit::Up => {
                     selected = selected.saturating_sub(1);
@@ -429,9 +494,9 @@ pub fn read_boxed_waking<R: BufRead, W: Write>(
             }
         }
         // An Enter with more text behind it is part of a paste: it must not send the first line
-        // now and the rest as later messages.
+        // now and the rest as later messages, and its break stays a break in the message.
         if more && edit == Edit::Enter {
-            edit = Edit::Char(' ');
+            edit = Edit::Newline;
         }
         match editor.key(edit) {
             Step::Continue => {}
@@ -589,33 +654,16 @@ mod tests {
 
     #[test]
     fn tab_completes_a_command_and_enter_sends_a_finished_one_as_it_is() {
-        let (line, _) = run_keys(
-            60,
-            24,
-            b"/prov\t
-",
-        );
+        let (line, _) = run_keys(60, 24, b"/prov\t\r");
         assert_eq!(line.as_deref(), Some("/provider "));
         // A finished command is not replaced by a longer one that starts the same way.
-        let (line, _) = run_keys(
-            60, 24, b"/model
-",
-        );
+        let (line, _) = run_keys(60, 24, b"/model\r");
         assert_eq!(line.as_deref(), Some("/model"));
         // A part of one is completed by Enter, which then needs another Enter to send.
-        let (line, _) = run_keys(
-            60, 24, b"/sess
-
-",
-        );
+        let (line, _) = run_keys(60, 24, b"/sess\r\r");
         assert_eq!(line.as_deref(), Some("/sessions "));
         // The word is replaced even when the cursor is inside it.
-        let (line, _) = run_keys(
-            60,
-            24,
-            b"/provx\x1b[D\t
-",
-        );
+        let (line, _) = run_keys(60, 24, b"/provx\x1b[D\t\r");
         assert_eq!(line.as_deref(), Some("/provider "));
     }
 
@@ -627,20 +675,10 @@ mod tests {
             shown.contains("▸ /model") && shown.contains("/models"),
             "{shown}"
         );
-        let (line, screen) = run_keys(
-            60,
-            24,
-            b"/etc/hosts
-",
-        );
+        let (line, screen) = run_keys(60, 24, b"/etc/hosts\r");
         assert_eq!(line.as_deref(), Some("/etc/hosts"));
         assert!(!screen.lines().join("\n").contains("▸"));
-        let (line, _) = run_keys(
-            60,
-            24,
-            b"hello /pro
-",
-        );
+        let (line, _) = run_keys(60, 24, b"hello /pro\r");
         assert_eq!(line.as_deref(), Some("hello /pro"));
     }
 
@@ -713,6 +751,9 @@ mod tests {
         assert_eq!(wrap(&chars("ab cdef"), 5), [(0, 3), (3, 7)]);
         // A space only at the start of the window is no place to break.
         assert_eq!(wrap(&chars(" abcdefg"), 5), [(0, 5), (5, 8)]);
+        // A line break in the text forces a new row after it.
+        assert_eq!(wrap(&chars("ab\ncdef"), 3), [(0, 3), (3, 6), (6, 7)]);
+        assert_eq!(wrap(&chars("ab\n"), 5), [(0, 3), (3, 3)]);
         for (text, inner) in [("a b c d e f g h", 4), ("xxxxxxxxxxxx", 5), ("a  b  c", 3)] {
             let rows = wrap(&chars(text), inner);
             assert_eq!(rows[0].0, 0);
@@ -768,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_text_with_line_breaks_is_one_message_drawn_once() {
+    fn a_pasted_text_with_line_breaks_keeps_them_and_is_one_message_drawn_once() {
         let mut input = Cursor::new(b"fix X\n/approve auto\nthen Y\r".to_vec());
         let mut output = Vec::new();
         let (line, _) = read_boxed(
@@ -780,7 +821,7 @@ mod tests {
             &|_| "info".to_owned(),
             &mut Vec::new,
         );
-        assert_eq!(line.as_deref(), Some("fix X /approve auto then Y"));
+        assert_eq!(line.as_deref(), Some("fix X\n/approve auto\nthen Y"));
         // Once before the paste and once after it, not once per character.
         let draws = String::from_utf8_lossy(&output).matches("info").count();
         assert!(draws <= 3, "{draws} draws");
@@ -796,6 +837,29 @@ mod tests {
             &mut Vec::new,
         );
         assert_eq!(line.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn a_bracketed_paste_keeps_its_line_breaks_and_only_the_enter_after_it_sends() {
+        // CRLF inside the paste is one break; the paste's own trailing break does not send.
+        let (line, _) = run_keys(30, 24, b"\x1b[200~first\r\nsecond\rthird\x1b[201~\r");
+        assert_eq!(line.as_deref(), Some("first\nsecond\nthird"));
+    }
+
+    #[test]
+    fn a_line_feed_sends_outside_a_paste_like_enter_does() {
+        // Terminals whose Enter key sends LF: it must send here too, not insert a break.
+        let (line, _) = run_keys(30, 24, b"hello\n");
+        assert_eq!(line.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn shift_enter_inserts_a_line_break_instead_of_sending() {
+        let (line, screen) = run_keys(30, 24, b"one\x1b[27;2;13~two\r");
+        assert_eq!(line.as_deref(), Some("one\ntwo"));
+        let shown = screen.lines().join("\n");
+        assert!(shown.contains("one"), "{shown}");
+        assert!(shown.contains("two"), "{shown}");
     }
 
     #[test]

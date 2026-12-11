@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 use std::rc::Rc;
+use std::time::Instant;
 
 use kernel::{Message, ToolCall};
 
@@ -278,6 +279,21 @@ fn tool_line(
         Some(n) => format!("▸ #{n} {name}"),
         None => format!("▸ {name}"),
     };
+    // A bash line says whether it will ask first, so a prompt never comes as a surprise.
+    let suffix = if name == "bash" {
+        let free = serde_json::from_str::<serde_json::Value>(arguments)
+            .ok()
+            .and_then(|v| {
+                v.get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .is_some_and(|command| crate::tools::is_free(&command));
+        if free { " (free)" } else { " (asks first)" }
+    } else {
+        ""
+    };
+    let head = format!("{head}{suffix}");
     let room = width.saturating_sub(head.chars().count() + 1).max(20);
     format!(
         "{}\n",
@@ -290,7 +306,17 @@ fn tool_line(
 
 /// The line after a tool has run: `  ✓ created a.txt (5 bytes)` or, for a failure, `  ✗ error: ...`.
 fn result_line(style: Style, result: &str, width: usize) -> String {
-    let text = crate::toolview::result_summary(result, width.saturating_sub(4).max(20));
+    let (approved, body) = match result
+        .strip_prefix(crate::toolview::APPROVED_MARKER)
+        .and_then(|rest| rest.strip_prefix('\n'))
+    {
+        Some(rest) => (true, rest),
+        None => (false, result),
+    };
+    let mut text = crate::toolview::result_summary(body, width.saturating_sub(4).max(20));
+    if approved {
+        text.push_str(" (approved by user)");
+    }
     if crate::toolview::failed(result) {
         format!("{}\n", style.red(&format!("  ✗ {text}")))
     } else {
@@ -498,6 +524,10 @@ pub struct Terminal<R, W> {
 struct Sticky {
     /// The info line, made when the work started.
     info: String,
+    /// What is happening now (`thinking…`, `running bash…`), as the observer last reported it.
+    stage: String,
+    /// When this message's work began, for the elapsed time in the box.
+    started: Instant,
     /// How many rows the box takes on screen.
     rows: usize,
     /// Whether it is on screen now (it is taken off while an approval question is shown).
@@ -628,8 +658,15 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
     /// The steps the model set are over it, and what runs in the background under it.
     fn draw_sticky(&mut self) {
         let size = terminal_size();
-        let mut info = match &self.sticky {
-            Some(sticky) => sticky.info.clone(),
+        let (mut info, stage) = match &self.sticky {
+            Some(sticky) => (
+                sticky.info.clone(),
+                format!(
+                    "{} · {}",
+                    sticky.stage,
+                    crate::tools::clock(sticky.started.elapsed())
+                ),
+            ),
             None => return,
         };
         if let Some(view) = &self.tasks {
@@ -643,8 +680,7 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
         } else {
             Vec::new()
         };
-        let (shown, rows) =
-            crate::inputbox::static_box(self.style, size, "working…", &info, &above);
+        let (shown, rows) = crate::inputbox::static_box(self.style, size, &stage, &info, &above);
         if let Some(sticky) = &mut self.sticky {
             sticky.rows = rows;
             sticky.visible = true;
@@ -714,11 +750,21 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
         self.steps_above = true;
         self.sticky = Some(Sticky {
             info,
+            stage: "thinking…".to_owned(),
+            started: Instant::now(),
             rows: 0,
             visible: false,
         });
         self.draw_sticky();
         self.start_watching();
+    }
+
+    /// Says what is happening now (`thinking…`, `running bash…`); the next redraw shows it
+    /// with the elapsed time, so callers set it just before printing or refreshing.
+    pub fn set_working_stage(&mut self, stage: &str) {
+        if let Some(sticky) = &mut self.sticky {
+            sticky.stage = stage.to_owned();
+        }
     }
 
     /// Gives the working box new info text (a model call was answered) and draws it again.
@@ -798,6 +844,10 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
         };
         let root = self.root.clone();
         let restored = self.restore.take().unwrap_or_default();
+        // Bracketed paste: the terminal marks pasted text, so its line breaks stay in the
+        // message instead of sending it line by line.
+        let _ = self.output.write_all(b"\x1b[?2004h");
+        let _ = self.output.flush();
         let (line, row, woke) = crate::inputbox::read_boxed_waking(
             &restored,
             &mut self.input,
@@ -809,6 +859,8 @@ impl<R: BufRead, W: Write> Terminal<R, W> {
             &mut || crate::attach::files_under(&root),
             Some(&wake),
         );
+        let _ = self.output.write_all(b"\x1b[?2004l");
+        let _ = self.output.flush();
         drop(raw);
         // The box goes; what was sent stays in the scrollback as a line of its own, in cyan.
         let _ = self
@@ -1377,13 +1429,14 @@ pub struct PrintObserver<R, W>(pub Shared<R, W>);
 
 impl<R: BufRead, W: Write> Observer for PrintObserver<R, W> {
     fn call_answered(&mut self, agent: &Agent) {
-        self.0
-            .borrow_mut()
-            .refresh_working(|width| info_text(agent, width));
+        let mut term = self.0.borrow_mut();
+        term.set_working_stage("thinking…");
+        term.refresh_working(|width| info_text(agent, width));
     }
 
     fn tool_call(&mut self, call: &ToolCall) {
         let mut term = self.0.borrow_mut();
+        term.set_working_stage(&format!("running {}…", call.name));
         let style = term.style();
         term.tools.push(crate::toolview::ToolRecord {
             name: call.name.clone(),
@@ -1409,6 +1462,7 @@ impl<R: BufRead, W: Write> Observer for PrintObserver<R, W> {
         // While a list of steps is unfinished its calls are not shown, unless one fails.
         if !term.calls_all && crate::tools::unfinished(&term.steps) {
             term.call_hidden = true;
+            term.refresh_sticky();
             return;
         }
         let line = tool_line(
@@ -1423,6 +1477,7 @@ impl<R: BufRead, W: Write> Observer for PrintObserver<R, W> {
 
     fn tool_result(&mut self, call: &ToolCall, result: &str) {
         let mut term = self.0.borrow_mut();
+        term.set_working_stage("thinking…");
         let style = term.style();
         if let Some(record) = term.tools.last_mut() {
             record.result = Some(result.to_owned());
@@ -1431,6 +1486,7 @@ impl<R: BufRead, W: Write> Observer for PrintObserver<R, W> {
         // A call that went well is one line (the call). Its result is shown when it failed, or
         // with `/calls all`.
         if !failed && !term.calls_all {
+            term.refresh_sticky();
             return;
         }
         let mut text = String::new();
@@ -1932,10 +1988,75 @@ fn quit_confirmed<R: BufRead, W: Write>(agent: &mut Agent, term: &Shared<R, W>) 
     yes
 }
 
+/// The profiles a subagent can run under, one line each, for when no task was given.
+fn say_profile_choices<R: BufRead, W: Write>(
+    term: &Shared<R, W>,
+    style: &Style,
+    choices: &[(String, String)],
+) {
+    if choices.is_empty() {
+        say_line(term, &style.dim("no profiles to run a subagent under"));
+        return;
+    }
+    say_line(
+        term,
+        &style.dim("subagent profiles (reader only looks; coder may change files):"),
+    );
+    for (name, kind) in choices {
+        say_line(term, &style.dim(&format!("  {name} ({kind})")));
+    }
+}
+
 /// `/subagent [profile] <task>` (issue 35): starts a subagent on a thread and returns at once.
+/// With no task (nothing, or only a profile name) a menu offers the profiles and then asks
+/// for the task; without menus the profiles are listed instead of a bare usage line.
 fn subagent_command<R: BufRead, W: Write>(agent: &mut Agent, term: &Shared<R, W>, rest: &str) {
     let style = term.borrow().style();
-    match agent.start_subagent(rest) {
+    let rest = rest.trim();
+    let choices = agent.profile_choices();
+    let only_profile = choices
+        .iter()
+        .find(|(name, _)| rest.eq_ignore_ascii_case(name))
+        .map(|(name, _)| name.clone());
+    let start_text: String = if rest.is_empty() || only_profile.is_some() {
+        if !term.borrow().menus_enabled() {
+            say_profile_choices(term, &style, &choices);
+            say_line(term, &style.yellow("usage: /subagent [profile] <task>"));
+            return;
+        }
+        let profile = if let Some(profile) = only_profile {
+            profile
+        } else {
+            if choices.is_empty() {
+                say_profile_choices(term, &style, &choices);
+                return;
+            }
+            let items: Vec<MenuItem> = choices
+                .iter()
+                .map(|(name, kind)| MenuItem::new(name.clone()).with_detail(kind.clone()))
+                .collect();
+            let Some(index) = term.borrow_mut().pick("subagent profile", &items) else {
+                return;
+            };
+            choices[index].0.clone()
+        };
+        say_line(
+            term,
+            &style.dim(&format!("task for the {profile} subagent:")),
+        );
+        let Some(task) = term.borrow_mut().read_line() else {
+            say_line(term, &style.yellow("usage: /subagent [profile] <task>"));
+            return;
+        };
+        if task.trim().is_empty() {
+            say_line(term, &style.yellow("usage: /subagent [profile] <task>"));
+            return;
+        }
+        format!("{profile} {}", task.trim())
+    } else {
+        rest.to_owned()
+    };
+    match agent.start_subagent(&start_text) {
         Ok(run) => {
             let kind = if run.coder {
                 "coder: it may change files"
@@ -3212,7 +3333,10 @@ mod tests {
         run(&mut r.agent, &r.term).unwrap();
 
         let out = screen(&r.term);
-        assert!(out.contains("▸ #1 bash echo hi && touch hi.txt\n"), "{out}");
+        assert!(
+            out.contains("▸ #1 bash (asks first) echo hi && touch hi.txt\n"),
+            "{out}"
+        );
         assert!(
             !out.contains("  ✓ hi\n"),
             "a result that went well is not shown: {out}"
@@ -3229,7 +3353,10 @@ mod tests {
         let requests = r.requests.borrow();
         assert_eq!(requests.len(), 4);
         // Request 2 carries the bash result: system, user, assistant, tool.
-        assert_eq!(tool_message(&requests[1], 3), "hi\n[exit code: 0]");
+        assert_eq!(
+            tool_message(&requests[1], 3),
+            "[approved by user]\nhi\n[exit code: 0]"
+        );
         // Request 4 carries the file contents.
         assert_eq!(tool_message(&requests[3], 7), "file text\n");
 
@@ -3812,7 +3939,7 @@ mod tests {
         // The pieces that should stand out do: prompt, tool lines, the question, errors.
         assert!(coloured.contains("\x1b[1;36m> \x1b[0m"), "{coloured}");
         assert!(
-            coloured.contains("\x1b[2m▸ #1 bash echo hi && touch hi.txt\x1b[0m"),
+            coloured.contains("\x1b[2m▸ #1 bash (asks first) echo hi && touch hi.txt\x1b[0m"),
             "{coloured}"
         );
         assert!(
@@ -4067,6 +4194,37 @@ mod tests {
     }
 
     #[test]
+    fn a_bash_call_line_says_whether_it_will_ask_first() {
+        let free = tool_line(
+            Style::plain(),
+            Some(1),
+            "bash",
+            r#"{"command":"ls src"}"#,
+            80,
+        );
+        assert!(free.contains("(free)"), "{free}");
+        let asks = tool_line(
+            Style::plain(),
+            Some(2),
+            "bash",
+            r#"{"command":"cat ../secret"}"#,
+            80,
+        );
+        assert!(asks.contains("(asks first)"), "{asks}");
+        let other = tool_line(
+            Style::plain(),
+            Some(3),
+            "read_file",
+            r#"{"path":"a.txt"}"#,
+            80,
+        );
+        assert!(
+            !other.contains("(free)") && !other.contains("(asks"),
+            "{other}"
+        );
+    }
+
+    #[test]
     fn the_selector_answers_yes_always_and_no_and_escape_is_no() {
         let dir = Scratch::new("repl-selector");
         // The cursor starts on "yes", so Enter alone is yes. Keys after each question:
@@ -4187,7 +4345,7 @@ mod tests {
         term.borrow_mut().enable_menus(true);
         term.borrow_mut().begin_working(|_| "the info".to_owned());
         let after_begin = screen(&term);
-        assert!(after_begin.contains("> working…"), "{after_begin:?}");
+        assert!(after_begin.contains("> thinking…"), "{after_begin:?}");
         assert!(after_begin.ends_with(" the info\r\n"), "{after_begin:?}");
 
         term.borrow_mut().say("a tool line\n");
@@ -4212,6 +4370,15 @@ mod tests {
         assert_eq!(&screen(&term)[mark..], "question\n");
         term.borrow_mut().resume_sticky();
         assert!(screen(&term).ends_with(" the info\r\n"));
+
+        // The stage the observer reports replaces the headline, with the elapsed time.
+        term.borrow_mut().set_working_stage("running bash…");
+        term.borrow_mut().refresh_sticky();
+        assert!(
+            screen(&term).contains("> running bash…"),
+            "{:?}",
+            screen(&term)
+        );
 
         let before_end = screen(&term).len();
         term.borrow_mut().end_working();
@@ -4409,7 +4576,7 @@ mod tests {
             "{out}"
         );
         assert!(
-            out.contains("m · test │ approve: manual │ last call: 1,300 in · 20 out │ chat: 2,500 in · 50 out │ context ≈ 1,300\n"),
+            out.contains("m · test │ approve: manual │ last call: 1,300 in · 20 out │ chat: 2,500 in (40% cached) · 50 out │ context ≈ 1,300\n"),
             "{out}"
         );
         assert!(out.contains("approve: auto │"), "{out}");
@@ -5038,6 +5205,25 @@ mod tests {
     }
 
     #[test]
+    fn subagent_with_no_task_offers_a_profile_menu_and_then_asks_for_the_task() {
+        use crate::agent::background_tests::Split;
+        let dir = Scratch::new("repl-subagent-picker");
+        let (split, h) = Split::new(vec![], vec![ScriptedProvider::text("the plan")]);
+        // Menus on (no stty, scripted keys): Enter picks the first profile, then the task line.
+        let (mut agent, term) = background_rig(&dir, "/subagent\n\rlook into x\n/exit\ny\n", split);
+        term.borrow_mut().enable_menus(false);
+        run(&mut agent, &term).unwrap();
+        let out = screen(&term);
+        assert!(out.contains("subagent profile"), "{out}");
+        assert!(out.contains("task for the builder subagent:"), "{out}");
+        assert!(
+            out.contains("subagent #1 started (builder, reader: it only looks)"),
+            "{out}"
+        );
+        drop(h);
+    }
+
+    #[test]
     fn the_commands_start_list_show_and_stop_a_run_and_quitting_asks() {
         use crate::agent::background_tests::Split;
         let dir = Scratch::new("repl-subagents");
@@ -5051,6 +5237,9 @@ mod tests {
         let out = screen(&term);
         assert!(out.contains("no subagents started in this run"), "{out}");
         assert!(out.contains("usage: /subagent [profile] <task>"), "{out}");
+        // With no task given, the profiles on offer are listed with their kind.
+        assert!(out.contains("planner (reader)"), "{out}");
+        assert!(out.contains("default (reader)"), "{out}");
         assert!(
             out.contains("subagent #1 started (planner, reader: it only looks)"),
             "{out}"

@@ -234,7 +234,9 @@ impl Tool for Bash {
             };
         }
         // Looking commands (`ls`, `cd`, ...) run without a question; see `commands.rs`.
-        if !is_free(&args.command)
+        // One that asked first says so in its result, so the model does not report it as silent.
+        let approved = !is_free(&args.command);
+        if approved
             && !self.approval.confirm(
                 self.approver.as_ref(),
                 "run this command?",
@@ -247,17 +249,23 @@ impl Tool for Bash {
                 .approval
                 .denial("denied by user: the command was not run");
         }
-        if args.background
+        let out = if args.background
             && let Some(shells) = &self.shells
         {
-            return match shells.start(&args.command, &self.cwd) {
+            match shells.start(&args.command, &self.cwd) {
                 Ok(n) => format!(
                     "started in the background as task {n}: task(action=output, id={n}) shows its output, task(action=stop, id={n}) stops it"
                 ),
                 Err(why) => why,
-            };
+            }
+        } else {
+            self.execute(&args.command, timeout)
+        };
+        if approved {
+            format!("{}\n{out}", crate::toolview::APPROVED_MARKER)
+        } else {
+            out
         }
-        self.execute(&args.command, timeout)
     }
 }
 
@@ -315,8 +323,8 @@ mod tests {
     fn reports_exit_codes() {
         let dir = Scratch::new("bash-exit");
         let tool = bash(dir.path(), DEFAULT_TIMEOUT, true);
-        assert_eq!(run(&tool, "true"), "[exit code: 0]");
-        assert_eq!(run(&tool, "exit 3"), "[exit code: 3]");
+        assert_eq!(run(&tool, "true"), "[approved by user]\n[exit code: 0]");
+        assert_eq!(run(&tool, "exit 3"), "[approved by user]\n[exit code: 3]");
     }
 
     #[test]
@@ -326,7 +334,7 @@ mod tests {
             &bash(dir.path(), DEFAULT_TIMEOUT, true),
             "echo one; echo two >&2; echo three",
         );
-        assert_eq!(out, "one\ntwo\nthree\n[exit code: 0]");
+        assert_eq!(out, "[approved by user]\none\ntwo\nthree\n[exit code: 0]");
     }
 
     #[test]
@@ -353,6 +361,16 @@ mod tests {
         let tool = bash(dir.path(), DEFAULT_TIMEOUT, true);
         run(&tool, "touch ran");
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn an_approved_command_says_so_in_its_result_and_a_free_one_does_not() {
+        let (tool, _seen, dir) = asked_tool("bash-approved-marker", crate::tools::Answer::Yes);
+        let approved = run(&tool, "touch ran");
+        assert!(approved.starts_with("[approved by user]\n"), "{approved:?}");
+        assert!(dir.path().join("ran").exists());
+        let free = run(&tool, "pwd");
+        assert!(!free.contains("[approved by user]"), "{free:?}");
     }
 
     #[test]
@@ -425,10 +443,10 @@ mod tests {
         let (tool, seen, dir) = asked_tool("bash-not-free", crate::tools::Answer::No);
         for command in [
             "touch ran",
-            "ls /",
+            "cat /etc/passwd",
             "ls | sh",
             "ls; touch ran",
-            "cd .. && ls",
+            "cd .. && cat secret.txt",
         ] {
             assert_eq!(
                 run(&tool, command),
@@ -600,7 +618,10 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(out, "[cancelled by the user and killed]");
+        assert_eq!(
+            out,
+            "[approved by user]\n[cancelled by the user and killed]"
+        );
     }
 
     #[test]
@@ -616,7 +637,7 @@ mod tests {
         let started = Instant::now();
         let out = run(&bash(dir.path(), DEFAULT_TIMEOUT, true), "sleep 30 &");
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert_eq!(out, "[exit code: 0]");
+        assert_eq!(out, "[approved by user]\n[exit code: 0]");
     }
 
     #[test]

@@ -128,9 +128,17 @@ pub fn summary(name: &str, arguments: &str, max: usize) -> String {
     cut(&shown, max)
 }
 
+/// First line of a bash result that ran only after the owner approved it (issue 61), so the
+/// model can tell an approved run from one that needed no question.
+pub const APPROVED_MARKER: &str = "[approved by user]";
+
 /// Whether a tool's answer reads as a failure: an error, a refusal, or a command that exited non-zero.
 pub fn failed(result: &str) -> bool {
     let result = result.trim_end();
+    let result = result
+        .strip_prefix(APPROVED_MARKER)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .unwrap_or(result);
     if result.starts_with("error:")
         || result.starts_with("denied by user")
         || result.starts_with("plan mode is on")
@@ -374,6 +382,9 @@ mod tests {
         assert!(failed("oops\n[exit code: 2]"));
         assert!(!failed("fine\n[exit code: 0]"));
         assert!(!failed("created a.txt (5 bytes)"));
+        // The approval marker does not hide a failure underneath it.
+        assert!(failed("[approved by user]\nerror: boom"));
+        assert!(!failed("[approved by user]\nfine\n[exit code: 0]"));
     }
 
     #[test]

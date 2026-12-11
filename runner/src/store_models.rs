@@ -30,6 +30,8 @@ pub struct StoredModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MergeReport {
     pub added: usize,
+    /// Fetched models the router no longer lists, removed from the stored list.
+    pub removed: usize,
     /// Models shown for the provider afterwards.
     pub shown: usize,
 }
@@ -117,9 +119,11 @@ impl Store {
         }
     }
 
-    /// Stores the ids a router listed that are not stored yet. An id counts as stored when it is
-    /// a model id or the original id of a fetched model, shown or hidden, so a renamed or deleted
-    /// model does not come back.
+    /// Stores the ids a router listed that are not stored yet, and removes shown fetched
+    /// models the router no longer lists. An id counts as stored when it is a model id or
+    /// the original id of a fetched model, shown or hidden, so a renamed or deleted model
+    /// does not come back. Models added by hand, the provider's default model, and hidden
+    /// (deleted-by-hand) fetched models are never removed by a refresh.
     pub fn merge_fetched(
         &mut self,
         provider: &str,
@@ -147,6 +151,32 @@ impl Store {
                 added += 1;
             }
         }
+        // What the router no longer lists is gone, unless the owner hid it by hand (a
+        // tombstone a later relisting must not resurrect) or it is the provider's default.
+        let default_model: String = tx.query_row(
+            "SELECT model FROM providers WHERE id = ?1",
+            [provider_id],
+            |row| row.get(0),
+        )?;
+        let fetched: Vec<(i64, String, String)> = {
+            let mut statement = tx.prepare(
+                "SELECT id, model_id, origin_id FROM provider_models \
+                 WHERE provider_id = ?1 AND hidden = 0 AND origin_id IS NOT NULL",
+            )?;
+            let rows = statement.query_map([provider_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut removed = 0;
+        for (row_id, model_id, origin_id) in fetched {
+            if model_id == default_model || ids.iter().any(|id| id == &origin_id || id == &model_id)
+            {
+                continue;
+            }
+            tx.execute("DELETE FROM provider_models WHERE id = ?1", [row_id])?;
+            removed += 1;
+        }
         let shown: i64 = tx.query_row(
             "SELECT COUNT(*) FROM provider_models WHERE provider_id = ?1 AND hidden = 0",
             [provider_id],
@@ -155,6 +185,7 @@ impl Store {
         tx.commit()?;
         Ok(MergeReport {
             added,
+            removed,
             shown: usize::try_from(shown).unwrap_or(0),
         })
     }
@@ -445,7 +476,7 @@ mod tests {
         let second = store
             .merge_fetched("p", &strings(&["a", "b", "c"]))
             .unwrap();
-        assert_eq!((second.added, second.shown), (1, 4));
+        assert_eq!((second.added, second.removed, second.shown), (1, 0, 4));
         let fetched = store.models_of("p").unwrap();
         assert_eq!(
             fetched
@@ -464,6 +495,37 @@ mod tests {
                 .origin_id,
             None
         );
+    }
+
+    #[test]
+    fn a_refresh_removes_fetched_models_the_router_no_longer_lists() {
+        let dir = Scratch::new("models-refresh-removes");
+        let mut store = open(&dir);
+        store.add_provider(&provider("p", "m")).unwrap();
+        store.add_model("p", "mine", "").unwrap();
+        store
+            .merge_fetched("p", &strings(&["a", "b", "gone"]))
+            .unwrap();
+        // The router drops b and gone: both fetched and shown, so both are removed. The
+        // hand-added model and the default stay even though the router does not list them.
+        let report = store.merge_fetched("p", &strings(&["a"])).unwrap();
+        assert_eq!((report.added, report.removed), (0, 2));
+        assert_eq!(ids(&store, "p"), ["a", "m", "mine"].map(String::from));
+        // A fetched model the owner deleted stays hidden even after a refresh that first
+        // unlists it and then lists it again: the tombstone is not collected.
+        let row = store
+            .models_of("p")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.model_id == "a")
+            .unwrap();
+        assert_eq!(
+            store.delete_model("p", row.row_id).unwrap(),
+            Deleted::Hidden
+        );
+        store.merge_fetched("p", &strings(&[])).unwrap();
+        store.merge_fetched("p", &strings(&["a"])).unwrap();
+        assert_eq!(ids(&store, "p"), ["m", "mine"].map(String::from));
     }
 
     #[test]

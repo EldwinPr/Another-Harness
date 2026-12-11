@@ -361,9 +361,10 @@ fn provider_screen<R: BufRead, W: Write>(agent: &mut Agent, term: &Shared<R, W>,
                 Ok(report) => done(
                     term,
                     &format!(
-                        "{} new model{}, {} stored",
+                        "{} new model{}, {} removed, {} stored",
                         report.added,
                         if report.added == 1 { "" } else { "s" },
+                        report.removed,
                         report.shown
                     ),
                 ),
@@ -889,7 +890,7 @@ mod tests {
         assert!(ids.contains(&"x/one".to_owned()) && ids.contains(&"x/two".to_owned()));
         assert!(ids.contains(&"am".to_owned()));
         assert!(
-            screen(&term).contains("2 new models, 3 stored"),
+            screen(&term).contains("2 new models, 0 removed, 3 stored"),
             "{}",
             screen(&term)
         );

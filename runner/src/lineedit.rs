@@ -26,6 +26,16 @@ pub enum Edit {
     Up,
     Down,
     Enter,
+    /// A line-feed byte (LF, also Ctrl-J): Enter on terminals that send LF for the Enter key,
+    /// so callers decide by context — it sends outside a paste and breaks the line inside one.
+    LineFeed,
+    /// Shift-Enter: put a line break in the text instead of sending it.
+    Newline,
+    /// The start of a bracketed paste (`ESC[200~`): everything until [`Edit::PasteEnd`] is
+    /// literal text, so its line breaks must not send the message line by line.
+    PasteStart,
+    /// The end of a bracketed paste (`ESC[201~`).
+    PasteEnd,
     /// Tab: accepts a suggestion when the box shows a list; otherwise nothing.
     Tab,
     /// The Escape key on its own: closes a list; otherwise nothing.
@@ -64,6 +74,11 @@ pub fn parse_edit(bytes: &[u8]) -> (Option<Edit>, usize) {
                     (b'D', _) => Some(Edit::Left),
                     (b'H', _) | (b'~', b"1" | b"7") => Some(Edit::Home),
                     (b'F', _) | (b'~', b"4" | b"8") => Some(Edit::End),
+                    (b'~', b"200") => Some(Edit::PasteStart),
+                    (b'~', b"201") => Some(Edit::PasteEnd),
+                    // Shift-Enter, as CSI u, as a modified key, or as `13;2~`.
+                    (b'u', b"13;2") | (b'~', b"27;2;13" | b"13;2") => Some(Edit::Newline),
+                    (b'u', b"13") => Some(Edit::Enter),
                     (b'~', b"3") | (b'~', b"3;5") => Some(Edit::Delete),
                     // Ctrl-Backspace as a modified key (xterm modifyOtherKeys, kitty).
                     (b'~', b"27;5;127" | b"27;5;8") | (b'u', b"127;5" | b"8;5") => {
@@ -81,7 +96,10 @@ pub fn parse_edit(bytes: &[u8]) -> (Option<Edit>, usize) {
             // key is read as itself.
             _ => (Some(Edit::Escape), 1),
         },
-        b'\r' | b'\n' => (Some(Edit::Enter), 1),
+        // Enter is usually CR; some terminals send LF for it. They stay distinct keys here
+        // because inside a paste a CR followed by an LF is one break, while Enter sends.
+        b'\r' => (Some(Edit::Enter), 1),
+        b'\n' => (Some(Edit::LineFeed), 1),
         b'\t' => (Some(Edit::Tab), 1),
         0x7f => (Some(Edit::Backspace), 1),
         0x08 | 0x17 => (Some(Edit::DeleteWord), 1),
@@ -198,6 +216,10 @@ impl LineEditor {
                 self.chars.insert(self.cursor, c);
                 self.cursor += 1;
             }
+            Edit::Newline => {
+                self.chars.insert(self.cursor, '\n');
+                self.cursor += 1;
+            }
             Edit::Left => self.cursor = self.cursor.saturating_sub(1),
             Edit::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
             Edit::WordLeft => self.cursor = self.word_start(self.cursor),
@@ -250,7 +272,8 @@ impl LineEditor {
                     self.cursor = self.chars.len();
                 }
             },
-            Edit::Enter => return Step::Submit,
+            Edit::Enter | Edit::LineFeed => return Step::Submit,
+            Edit::PasteStart | Edit::PasteEnd => {}
             Edit::Tab | Edit::Escape => {}
             Edit::Eof => {
                 if self.chars.is_empty() {
@@ -323,6 +346,15 @@ pub fn read_edited<R: BufRead, W: Write>(
             }
         };
         let _ = used;
+        // Paste markers mean nothing to a one-line editor; a line break key sends the line.
+        if matches!(edit, Edit::PasteStart | Edit::PasteEnd) {
+            continue;
+        }
+        let edit = if matches!(edit, Edit::LineFeed | Edit::Newline) {
+            Edit::Enter
+        } else {
+            edit
+        };
         match editor.key(edit) {
             Step::Continue => {}
             Step::Submit => {
@@ -381,6 +413,22 @@ mod tests {
             ]
         );
         assert_eq!(keys(b"\x7f"), [Edit::Backspace]);
+    }
+
+    #[test]
+    fn shift_enter_and_paste_markers_are_recognised_and_a_line_feed_is_its_own_key() {
+        assert_eq!(
+            keys(b"\x1b[27;2;13~\x1b[13;2u\x1b[13;2~\n\r\x1b[200~\x1b[201~"),
+            [
+                Edit::Newline,
+                Edit::Newline,
+                Edit::Newline,
+                Edit::LineFeed,
+                Edit::Enter,
+                Edit::PasteStart,
+                Edit::PasteEnd
+            ]
+        );
     }
 
     #[test]

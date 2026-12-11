@@ -6,8 +6,8 @@
 /// Commands that run without asking when they are used alone, chained with `;`, `&&` or `||`, or
 /// piped into each other. `find`, `sed`, `node`, `python` and `grep` only in the narrow forms
 /// `find_ok`, `sed_ok`, `free_stage` and `grep_ok` accept.
-/// They only look, or only make a folder in the working directory; every path they are given
-/// must be relative and stay below the working directory (see [`is_free`]).
+/// They only look, or only make a folder in the working directory; paths must stay below the
+/// working directory, except that `ls` may list any path (see [`is_free`]).
 pub const FREE_COMMANDS: &[&str] = &[
     "ls", "cd", "pwd", "echo", "mkdir", "sleep", "pgrep", "cat", "head", "tail", "wc", "du",
     "grep", "find", "sed", "sort", "uniq", "printf", "node", "python", "python3", "git", "which",
@@ -30,13 +30,38 @@ const SHELL_CONTROL: &[char] = &[
 ];
 
 /// Whether the whole command line may run without asking: every command in it, joined by `;`,
-/// `&&`, `||` or a pipe `|`, must be one of the looking commands below, with arguments that stay
-/// inside the working directory.
+/// `&&`, `||` or a pipe `|`, must be one of the looking commands below. Paths must stay inside
+/// the working directory, except for paths given to `ls`, which only lists names and metadata
+/// and never reads file contents. A relative `cd` (including `cd ../..`) is itself free, but
+/// once a `cd` climbs above the working directory, path operands after it still ask: the latch
+/// below never unsets within the line, so `cd ..; cat file` cannot sneak a read past the gate.
+/// This is a textual check, not a sandbox: symlinks and shell expansions can resolve outside.
 pub fn is_free(command: &str) -> bool {
-    match stages(command) {
-        Some(stages) => !stages.is_empty() && stages.iter().all(|words| free_stage(words)),
-        None => false,
+    let Some(stages) = stages(command) else {
+        return false;
+    };
+    if stages.is_empty() {
+        return false;
     }
+    let (mut depth, mut escaped) = (0i32, false);
+    stages.iter().all(|words| {
+        let ok = free_stage(words, escaped);
+        if ok && words.first().map(String::as_str) == Some("cd") {
+            depth = cd_depth(depth, &words[1]);
+            escaped = escaped || depth < 0;
+        }
+        ok
+    })
+}
+
+/// How far below the working directory a `cd` operand lands, counting components only
+/// (`..` climbs one level, any other component descends one; the names are not tracked).
+fn cd_depth(depth: i32, dir: &str) -> i32 {
+    dir.split('/').fold(depth, |d, piece| match piece {
+        "" | "." => d,
+        ".." => d - 1,
+        _ => d + 1,
+    })
 }
 
 /// Whether the command may run in a subagent: [`is_free`], and nothing that makes a folder.
@@ -196,19 +221,25 @@ fn stages(command: &str) -> Option<Vec<Vec<String>>> {
 }
 
 /// One command with its words: is it a looking command used in a looking way?
-fn free_stage(words: &[String]) -> bool {
+fn free_stage(words: &[String], escaped: bool) -> bool {
     let Some((name, args)) = words.split_first() else {
         return false;
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match name.as_str() {
-        "ls" | "cat" | "head" | "wc" | "mkdir" | "du" | "diff" | "cmp" | "stat" | "basename"
-        | "dirname" | "cut" | "nl" | "ps" => args.iter().all(|a| path_ok(a)),
-        "tail" => tail_ok(&args),
+        // Listing only ever shows names and metadata, so any path it names is free.
+        "ls" => true,
+        "cat" | "head" | "wc" | "mkdir" | "du" | "diff" | "cmp" | "stat" | "basename"
+        | "dirname" | "cut" | "nl" | "ps" => args.iter().all(|a| path_at(a, escaped)),
+        "tail" => tail_ok(&args, escaped),
         // Reads standard input only: its words are characters, not paths.
         "tr" => args.iter().all(|a| !a.starts_with('/') || a.len() == 1),
         // A bare `cd` goes to $HOME and `cd -` to the old directory: both leave the folder.
-        "cd" => matches!(args.as_slice(), [dir] if !dir.starts_with('-') && path_ok(dir)),
+        // A relative `cd` is navigation only; [`is_free`] latches path checks after one that
+        // climbs above the working directory.
+        "cd" => {
+            matches!(args.as_slice(), [dir] if !dir.is_empty() && !dir.starts_with(['-', '/', '~']))
+        }
         "pwd" => args.iter().all(|a| matches!(*a, "-L" | "-P")),
         "echo" | "pgrep" | "printf" => true,
         // Bare only: any argument would run a command (`env FOO=1 rm x`).
@@ -224,14 +255,14 @@ fn free_stage(words: &[String]) -> bool {
         }
         // Looks a program name up on PATH: plain names, no flags, and never a path.
         "which" => !args.is_empty() && args.iter().all(|a| !a.starts_with('-') && !a.contains('/')),
-        "sort" => sort_ok(&args),
+        "sort" => sort_ok(&args, escaped),
         "uniq" => {
             // A second path would be the file it writes to.
             args.iter()
                 .filter(|a| **a == "-" || !a.starts_with('-'))
                 .count()
                 <= 1
-                && args.iter().all(|a| path_ok(a))
+                && args.iter().all(|a| path_at(a, escaped))
         }
         "sleep" => {
             args.len() == 1
@@ -241,20 +272,20 @@ fn free_stage(words: &[String]) -> bool {
         "python" | "python3" => args.len() == 1 && matches!(args[0], "--version" | "-V"),
         "node" => match args.as_slice() {
             ["--version" | "-v"] => true,
-            ["--check" | "-c", file] => !file.starts_with('-') && path_ok(file),
+            ["--check" | "-c", file] => !file.starts_with('-') && path_at(file, escaped),
             _ => false,
         },
-        "grep" => grep_ok(&args),
-        "git" => git_ok(&args),
-        "find" => find_ok(&args),
-        "sed" => sed_ok(&args),
+        "grep" => grep_ok(&args, escaped),
+        "git" => git_ok(&args, escaped),
+        "find" => find_ok(&args, escaped),
+        "sed" => sed_ok(&args, escaped),
         _ => false,
     }
 }
 
 /// `grep` reads: the first argument that is not a flag is the pattern (anything), the rest are
 /// paths. Flags that read patterns or exclusions from a file are refused.
-fn grep_ok(args: &[&str]) -> bool {
+fn grep_ok(args: &[&str], escaped: bool) -> bool {
     let mut pattern_seen = false;
     for arg in args {
         if let Some(long) = arg.strip_prefix("--") {
@@ -263,19 +294,19 @@ fn grep_ok(args: &[&str]) -> bool {
             {
                 return false;
             }
-            if !path_ok(arg) {
+            if !path_at(arg, escaped) {
                 return false;
             }
         } else if let Some(cluster) = arg.strip_prefix('-')
             && !cluster.is_empty()
         {
             // With -e the pattern is given, so the first word after it would be a file.
-            if cluster.contains('f') || cluster.contains('e') {
+            if cluster.contains('f') || cluster.contains('e') || !path_at(arg, escaped) {
                 return false;
             }
         } else if !pattern_seen {
             pattern_seen = true;
-        } else if !path_ok(arg) {
+        } else if !path_at(arg, escaped) {
             return false;
         }
     }
@@ -285,7 +316,7 @@ fn grep_ok(args: &[&str]) -> bool {
 /// `git` only as `git status|log|diff|show|ls-files|blame|rev-parse|check-ignore ...` (and `remote -v`, `branch -a`) straight after the name (no `-c` or `-C` before
 /// the subcommand), which read the repository. Flags that write a file or run a program are
 /// refused, and every path must stay below the working directory.
-fn git_ok(args: &[&str]) -> bool {
+fn git_ok(args: &[&str], escaped: bool) -> bool {
     const REFUSED: &[&str] = &[
         "output",
         "ext-diff",
@@ -319,20 +350,20 @@ fn git_ok(args: &[&str]) -> bool {
     rest.iter().all(|arg| {
         if let Some(long) = arg.strip_prefix("--") {
             let name = long.split_once('=').map_or(long, |(name, _)| name);
-            !REFUSED.contains(&name) && path_ok(arg)
+            !REFUSED.contains(&name) && path_at(arg, escaped)
         } else if let Some(cluster) = arg.strip_prefix('-')
             && !cluster.is_empty()
         {
             // `-O<file>` reads an order file; `-c` before the subcommand is not reached here.
-            !cluster.starts_with('O')
+            !cluster.starts_with('O') && path_at(arg, escaped)
         } else {
-            path_ok(arg)
+            path_at(arg, escaped)
         }
     })
 }
 
 /// `sort` reads and prints; the flags that write a file or run a program are refused.
-fn sort_ok(args: &[&str]) -> bool {
+fn sort_ok(args: &[&str], escaped: bool) -> bool {
     args.iter().all(|arg| {
         if let Some(long) = arg.strip_prefix("--") {
             // GNU sort takes any unique prefix of a long option, so `--o` is `--output`.
@@ -345,40 +376,41 @@ fn sort_ok(args: &[&str]) -> bool {
             ]
             .iter()
             .any(|full| !name.is_empty() && full.starts_with(name));
-            !writes && path_ok(arg)
+            !writes && path_at(arg, escaped)
         } else if let Some(cluster) = arg.strip_prefix('-')
             && !cluster.is_empty()
         {
-            !cluster.contains('o') && !cluster.contains('T')
+            !cluster.contains('o') && !cluster.contains('T') && path_at(arg, escaped)
         } else {
-            path_ok(arg)
+            path_at(arg, escaped)
         }
     })
 }
 
 /// `find` lists: the actions that run, delete or write are refused, and every word must stay
 /// below the working directory.
-fn find_ok(args: &[&str]) -> bool {
+fn find_ok(args: &[&str], escaped: bool) -> bool {
     const ACTIONS: &[&str] = &[
         "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
     ];
-    args.iter().all(|a| !ACTIONS.contains(a) && path_ok(a))
+    args.iter()
+        .all(|a| !ACTIONS.contains(a) && path_at(a, escaped))
 }
 
 /// `tail` prints the end of a file and ends, unless it follows one (`-f`/`-F`/`--follow`),
 /// which never ends on its own. Any `f` or `F` in a short-flag cluster (`-fn 5`) refuses too,
 /// as do `--follow`/`--retry` in any abbreviated long form.
-fn tail_ok(args: &[&str]) -> bool {
+fn tail_ok(args: &[&str], escaped: bool) -> bool {
     args.iter().all(|arg| {
         if let Some(long) = arg.strip_prefix("--") {
             let name = long.split_once('=').map_or(long, |(name, _)| name);
             let follows =
                 !name.is_empty() && ("follow".starts_with(name) || "retry".starts_with(name));
-            !follows && path_ok(arg)
+            !follows && path_at(arg, escaped)
         } else if arg.starts_with('-') && arg.len() > 1 {
-            !arg[1..].chars().any(|c| matches!(c, 'f' | 'F')) && path_ok(arg)
+            !arg[1..].chars().any(|c| matches!(c, 'f' | 'F')) && path_at(arg, escaped)
         } else {
-            path_ok(arg)
+            path_at(arg, escaped)
         }
     })
 }
@@ -388,12 +420,15 @@ fn tail_ok(args: &[&str]) -> bool {
 /// `/` (`\/` stays inside); brackets are not interpreted, so `sed -n '/[/]p'` is cut early and
 /// refused. Asking when sed would not is safe; our scan must never end later than sed's
 /// (e.g. `/x/;e id/` must not be read as one regex), so anything after the closing `p` refuses.
-fn sed_ok(args: &[&str]) -> bool {
+fn sed_ok(args: &[&str], escaped: bool) -> bool {
     let ["-n", script, files @ ..] = args else {
         return false;
     };
     // A word starting with `-` is a flag (`-e`, `-i`, `-f`), not a file.
-    if !files.iter().all(|f| !f.starts_with('-') && path_ok(f)) {
+    if !files
+        .iter()
+        .all(|f| !f.starts_with('-') && path_at(f, escaped))
+    {
         return false;
     }
     let Some(rest) = sed_addr(script) else {
@@ -441,8 +476,18 @@ fn sed_addr(rest: &str) -> Option<&str> {
     }
 }
 
+/// [`path_ok`], plus the escape latch from [`is_free`]: after a `cd` above the working
+/// directory, a plain path operand names a file out there, so it asks (flags still pass).
+fn path_at(token: &str, escaped: bool) -> bool {
+    !(escaped && !token.starts_with('-')) && path_ok(token)
+}
+
 /// A flag, or a path that is relative and does not climb out of the working directory.
 fn path_ok(token: &str) -> bool {
+    // Even a leading `-` can be a file operand after `--`.
+    if token.split('/').any(|piece| piece == "..") {
+        return false;
+    }
     if token.starts_with('-') {
         // `--dir=/etc` names a path too.
         return token
@@ -456,9 +501,9 @@ fn path_ok(token: &str) -> bool {
 /// For a command that may be remembered with "always": the key the permission is stored under and
 /// what to call it on screen.
 ///
-/// One plain program with plain arguments is remembered as the program (`git ...`). Anything else
-/// (a program that runs other commands, a chain, a pipe, a redirect, a path) is remembered as this
-/// exact command line only, so "always" never allows more than the owner has seen.
+/// One plain program with plain, in-directory arguments is remembered as the program (`git ...`).
+/// Anything else (a program that runs other commands, a chain, a pipe, a redirect, or an outside
+/// path) is remembered as this exact command line only.
 pub fn always_for(command: &str) -> Option<(String, String)> {
     let command = command.trim();
     if command.is_empty() {
@@ -471,7 +516,12 @@ pub fn always_for(command: &str) -> Option<(String, String)> {
     let simple = !command
         .chars()
         .any(|c| SHELL_CONTROL.contains(&c) || c.is_control());
-    if simple && plain && !RUNS_OTHER_COMMANDS.contains(&name) {
+    let inside = stages(command).is_some_and(|stages| {
+        stages
+            .iter()
+            .all(|words| words.iter().skip(1).all(|word| path_ok(word)))
+    });
+    if simple && plain && inside && !RUNS_OTHER_COMMANDS.contains(&name) {
         return Some((format!("bash:{name}"), format!("`{name}` commands")));
     }
     Some((format!("bash-exact:{command}"), exact_label(command)))
@@ -691,7 +741,6 @@ mod tests {
             "echo x | uniq - out.txt",
             ". ./x.sh",
             "du /",
-            "ls --color=/etc/x",
             "grep 'unclosed x",
             "echo 'a' 'b",
         ] {
@@ -702,8 +751,6 @@ mod tests {
     #[test]
     fn paths_must_stay_below_the_working_directory() {
         for command in [
-            "ls /",
-            "ls /etc",
             "cd /tmp",
             "cd ~",
             "cd ~/x",
@@ -712,7 +759,6 @@ mod tests {
             "mkdir -p /tmp/x",
             "head -n 3 \"/etc/passwd\"",
             "cat ok.txt /etc/passwd",
-            "ls ..",
         ] {
             assert!(!is_free(command), "should ask: {command:?}");
         }
@@ -856,6 +902,122 @@ mod tests {
         for command in ["sed -e 's/a/b/' x", "sed -f s.sed x", "sed -i 's/a/b/' x"] {
             assert!(!is_free(command), "should ask: {command:?}");
         }
+    }
+
+    #[test]
+    fn relative_cd_is_free_but_paths_after_climbing_out_still_ask() {
+        for command in [
+            "cd ..",
+            "cd ../..; ls",
+            "cd ../..; echo done",
+            "cd sub; pwd",
+            "cd ..; ls /etc",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in [
+            // Reading a file by a plain relative name from above the folder must not sneak past.
+            "cd ..; cat Cargo.toml",
+            "cd ../..; cat src/Cargo.toml",
+            "cd ..; cd sub; cat file.txt",
+            "cd sub; cat ../secret",
+            "cd /tmp; ls",
+            "cd ~; ls",
+        ] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
+    }
+
+    #[test]
+    fn listings_are_free_but_outside_file_reads_still_ask() {
+        for command in [
+            "ls ..",
+            "ls -la .. 2>&1 | head -40; echo ---; ls Chat.toml 2>&1; cat Chat.toml 2>/dev/null | head -40",
+            "ls ../other",
+            "ls /",
+            "ls /etc",
+            "ls ~",
+            "ls --color=/etc/x",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in [
+            "cat ../secret",
+            "cat /etc/passwd",
+            "cat -- -/../../secret",
+            "grep pattern -- -/../../x",
+            "sort -- -/../../secret",
+            "git show -- -/../../secret",
+            "head -n 3 ../secret",
+            "ls ..; cat ../secret",
+            "ls ..; rm file",
+            "ls .. && curl https://example.test",
+            "ls ../ > output",
+        ] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
+    }
+
+    #[test]
+    fn outside_path_approvals_cover_only_the_exact_command() {
+        for command in [
+            "cat ../secret",
+            "cat /etc/passwd",
+            "cat '../secret'",
+            "head -n 3 ../secret",
+            "grep pattern ../secret",
+            "cat --file=/etc/passwd",
+            "cat -- -/../../secret",
+        ] {
+            let (id, label) = always_for(command).unwrap();
+            assert_eq!(id, format!("bash-exact:{command}"), "{command:?}");
+            assert!(label.starts_with("this exact command ("), "{label}");
+        }
+        assert_eq!(always_for("cat local").unwrap().0, "bash:cat");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_read_always_is_exact_and_lasts_only_for_the_session() {
+        use crate::tools::{Answer, Approver, Ask, Bash, DEFAULT_TIMEOUT, Mode, Tool, shared_mode};
+        use std::sync::{Arc, Mutex};
+
+        struct Recorder(Arc<Mutex<Vec<String>>>);
+        impl Approver for Recorder {
+            fn approve(&self, ask: &Ask) -> Answer {
+                self.0.lock().unwrap().push(ask.detail.to_owned());
+                Answer::Always
+            }
+        }
+
+        let dir = crate::tools::testutil::Scratch::new("outside-read-approval");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(dir.path().join("one"), "first").unwrap();
+        std::fs::write(dir.path().join("two"), "second").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let approval = shared_mode(Mode::Manual);
+        let tool = Bash::new(&cwd, DEFAULT_TIMEOUT, Box::new(Recorder(Arc::clone(&seen))))
+            .with_approval(approval.clone());
+        let run = |command: &str| tool.run(&serde_json::json!({ "command": command }).to_string());
+
+        assert!(run("ls ..").contains("workspace"));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(run("cat ../one").contains("first"));
+        assert!(run("cat ../one").contains("first"));
+        assert!(run("cat ../two").contains("second"));
+        assert_eq!(*seen.lock().unwrap(), ["cat ../one", "cat ../two"]);
+        assert_eq!(approval.forget_always(), 2);
+        assert!(run("cat ../one").contains("first"));
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        let new_session = Bash::new(&cwd, DEFAULT_TIMEOUT, Box::new(Recorder(Arc::clone(&seen))));
+        assert!(
+            new_session
+                .run(&serde_json::json!({ "command": "cat ../one" }).to_string())
+                .contains("first")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 4);
     }
 
     #[test]

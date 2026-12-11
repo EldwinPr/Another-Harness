@@ -35,12 +35,16 @@ pub struct ChatUsage {
     /// The newest call that was answered.
     pub last: Option<Tokens>,
     pub prompt_total: u64,
+    /// Cached prompt tokens across this chat's own calls (subagents add no cached figure:
+    /// their totals carry prompt and completion only), for the cache-hit percentage.
+    pub cached_total: u64,
     pub completion_total: u64,
 }
 
 impl ChatUsage {
     pub fn add(&mut self, tokens: Tokens) {
         self.prompt_total += tokens.prompt.unwrap_or(0);
+        self.cached_total += tokens.cached.unwrap_or(0);
         self.completion_total += tokens.completion.unwrap_or(0);
         self.last = Some(tokens);
     }
@@ -50,6 +54,18 @@ impl ChatUsage {
     pub fn add_subagent(&mut self, prompt: u64, completion: u64) {
         self.prompt_total += prompt;
         self.completion_total += completion;
+    }
+}
+
+/// ` (41%)` when a call reported cached tokens, for the short forms that have no room for the
+/// cached count itself. Empty when nothing was reported or nothing was cached.
+fn cached_pct_suffix(cached: Option<u64>, prompt: Option<u64>) -> String {
+    match cached
+        .zip(prompt)
+        .and_then(|(c, p)| cached_pct(c, p).filter(|_| c > 0))
+    {
+        Some(pct) => format!(" ({pct}%)"),
+        None => String::new(),
     }
 }
 
@@ -68,6 +84,15 @@ pub fn thousands(n: u64) -> String {
 
 fn count(n: Option<u64>) -> String {
     n.map_or_else(|| "?".to_owned(), thousands)
+}
+
+/// Cached prompt tokens as a whole percentage of prompt tokens, capped at 100 (a router that
+/// reports more cached than prompt still reads as fully cached). `None` when it cannot be told.
+fn cached_pct(cached: u64, prompt: u64) -> Option<u64> {
+    if prompt == 0 {
+        return None;
+    }
+    Some(((cached.saturating_mul(100) + prompt / 2) / prompt).min(100))
 }
 
 /// Everything the info line shows.
@@ -116,17 +141,31 @@ pub fn info_line(info: &Info, width: Option<usize>) -> String {
         match &last_tokens {
             None => "last call: none yet".to_owned(),
             Some((prompt, cached, completion)) => {
-                let cached = cached
-                    .as_ref()
-                    .map_or(String::new(), |c| format!(" ({c} cached)"));
+                let cached = match (cached.as_ref(), usage.last.and_then(|t| t.cached)) {
+                    (Some(c), Some(cached_n)) => {
+                        cached_pct(cached_n, usage.last.and_then(|t| t.prompt).unwrap_or(0))
+                            .map_or_else(
+                                || format!(" ({c} cached)"),
+                                |pct| format!(" ({c} cached · {pct}%)"),
+                            )
+                    }
+                    _ => String::new(),
+                };
                 format!("last call: {prompt} in{cached} · {completion} out")
             }
         },
-        format!(
-            "chat: {} in · {} out",
-            thousands(usage.prompt_total),
-            thousands(usage.completion_total)
-        ),
+        match cached_pct(usage.cached_total, usage.prompt_total) {
+            Some(pct) if usage.cached_total > 0 => format!(
+                "chat: {} in ({pct}% cached) · {} out",
+                thousands(usage.prompt_total),
+                thousands(usage.completion_total)
+            ),
+            _ => format!(
+                "chat: {} in · {} out",
+                thousands(usage.prompt_total),
+                thousands(usage.completion_total)
+            ),
+        },
         match &context {
             Some(c) => format!("context ≈ {c}"),
             None => "context: not sent yet".to_owned(),
@@ -137,7 +176,7 @@ pub fn info_line(info: &Info, width: Option<usize>) -> String {
     .collect::<Vec<_>>()
     .join(" │ ");
 
-    // Short: the same facts with short labels and no cached count.
+    // Short: the same facts with short labels and the cache percentage but no cached count.
     let short_numbers: Vec<String> = [if info.always > 0 {
         format!("{} (+{})", info.approve, info.always)
     } else {
@@ -148,11 +187,18 @@ pub fn info_line(info: &Info, width: Option<usize>) -> String {
     .chain([
         match &last_tokens {
             None => "last: none".to_owned(),
-            Some((prompt, _, completion)) => format!("last {prompt} in · {completion} out"),
+            Some((prompt, _, completion)) => {
+                let pct = cached_pct_suffix(
+                    usage.last.and_then(|t| t.cached),
+                    usage.last.and_then(|t| t.prompt),
+                );
+                format!("last {prompt} in{pct} · {completion} out")
+            }
         },
         format!(
-            "chat {}/{}",
+            "chat {}{}/{}",
             thousands(usage.prompt_total),
+            cached_pct_suffix(Some(usage.cached_total), Some(usage.prompt_total)),
             thousands(usage.completion_total)
         ),
         match &context {
@@ -220,10 +266,11 @@ mod tests {
         });
         usage.add(Tokens {
             prompt: Some(150),
-            cached: None,
+            cached: Some(50),
             completion: None,
         });
         assert_eq!((usage.prompt_total, usage.completion_total), (250, 10));
+        assert_eq!(usage.cached_total, 50);
         assert_eq!(usage.last.unwrap().prompt, Some(150));
     }
 
@@ -259,13 +306,16 @@ mod tests {
         });
         assert_eq!(
             info_line(&info(&usage, 2), None),
-            "m · prov │ approve: manual (+2 always) │ last call: 1,234 in (512 cached) · 56 out │ chat: 1,234 in · 56 out │ context ≈ 1,234"
+            "m · prov │ approve: manual (+2 always) │ last call: 1,234 in (512 cached · 41%) · 56 out │ chat: 1,234 in (41% cached) · 56 out │ context ≈ 1,234"
         );
         usage.add(Tokens::default());
         let line = info_line(&info(&usage, 0), None);
         assert!(line.contains("last call: ? in · ? out"), "{line}");
         assert!(line.contains("context: not sent yet"), "{line}");
-        assert!(line.contains("chat: 1,234 in · 56 out"), "{line}");
+        assert!(
+            line.contains("chat: 1,234 in (41% cached) · 56 out"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -307,12 +357,12 @@ mod tests {
         let short = info_line(&i, Some(full.chars().count() - 1));
         assert_eq!(
             short,
-            "m · prov │ manual (+1) │ last 1,200 in · 30 out │ chat 1,200/30 │ ctx 1,200"
+            "m · prov │ manual (+1) │ last 1,200 in (83%) · 30 out │ chat 1,200 (83%)/30 │ ctx 1,200"
         );
         let numbers = info_line(&i, Some(short.chars().count() - 1));
         assert_eq!(
             numbers,
-            "manual (+1) │ last 1,200 in · 30 out │ chat 1,200/30 │ ctx 1,200"
+            "manual (+1) │ last 1,200 in (83%) · 30 out │ chat 1,200 (83%)/30 │ ctx 1,200"
         );
         let fresh = ChatUsage::default();
         assert_eq!(
