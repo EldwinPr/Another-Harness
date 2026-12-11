@@ -353,21 +353,62 @@ fn find_ok(args: &[&str]) -> bool {
     args.iter().all(|a| !ACTIONS.contains(a) && path_ok(a))
 }
 
-/// `sed` only as `sed -n '<lines>p' [files]`, which prints lines and edits nothing.
+/// `sed` only as `sed -n '<addr[,addr]>p' [files]`, which prints lines and edits nothing.
+/// An address is a line number, `$`, or `/regex/`. The regex is scanned to the first unescaped
+/// `/` (`\/` stays inside); brackets are not interpreted, so `sed -n '/[/]p'` is cut early and
+/// refused. Asking when sed would not is safe; our scan must never end later than sed's
+/// (e.g. `/x/;e id/` must not be read as one regex), so anything after the closing `p` refuses.
 fn sed_ok(args: &[&str]) -> bool {
     let ["-n", script, files @ ..] = args else {
         return false;
     };
-    let Some(range) = script.strip_suffix('p') else {
+    // A word starting with `-` is a flag (`-e`, `-i`, `-f`), not a file.
+    if !files.iter().all(|f| !f.starts_with('-') && path_ok(f)) {
+        return false;
+    }
+    let Some(rest) = sed_addr(script) else {
         return false;
     };
-    let number = |s: &str| s == "$" || (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
-    let range_ok = match range.split_once(',') {
-        None => number(range),
-        Some((from, to)) => number(from) && number(to),
+    let rest = match rest.strip_prefix(',') {
+        Some(after_comma) => {
+            let Some(after) = sed_addr(after_comma) else {
+                return false;
+            };
+            after
+        }
+        None => rest,
     };
-    // A word starting with `-` is a flag (`-e`, `-i`, `-f`), not a file.
-    range_ok && files.iter().all(|f| !f.starts_with('-') && path_ok(f))
+    rest == "p"
+}
+
+/// One `sed` address at the start of `rest`: line number, `$`, or `/regex/` up to the first
+/// unescaped `/`. Returns what follows the address, or `None` when there is no whole address
+/// (an empty or unclosed regex refuses, so the command asks).
+fn sed_addr(rest: &str) -> Option<&str> {
+    if let Some(regex) = rest.strip_prefix('/') {
+        let mut chars = regex.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next()?;
+                }
+                '/' if i != 0 => return Some(&regex[i + 1..]),
+                '/' => return None,
+                c if c.is_control() => return None,
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if let Some(after) = rest.strip_prefix('$') {
+        return Some(after);
+    }
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        None
+    } else {
+        Some(&rest[digits..])
+    }
 }
 
 /// A flag, or a path that is relative and does not climb out of the working directory.
@@ -697,6 +738,27 @@ mod tests {
         assert_eq!(always_for("python3 a.py"), always_for("  python3 a.py "));
         assert_eq!(always_for(""), None);
         assert_eq!(always_for("   "), None);
+    }
+
+    #[test]
+    fn sed_regex_addresses_are_free_and_writing_forms_ask() {
+        for command in [
+            "sed -n '/^function validate/,/^}/p' restaurant/script.js",
+            "sed -n '/POST the request form/,$p' pastry/script.js",
+            "sed -n '/a\\/b/p' a.txt",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in [
+            "sed -n '/x/;e id/p' a",
+            "sed -n '/x/w out/p' a",
+            "sed -n '/x/r /etc/passwd/p' a",
+            "sed -n '/x' a",
+            "sed -n '/x/p' /etc/passwd",
+            "sed -n '/[/]p' a.txt",
+        ] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
     }
 
     #[test]
