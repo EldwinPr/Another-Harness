@@ -844,6 +844,21 @@ mod tests {
     }
 
     #[test]
+    fn read_only_forms_from_the_logs_are_free_and_the_following_ones_are_not() {
+        // The rows not already in the per-step tables above: the piped form from the logs,
+        // the numeric range, and the sed flag forms that must keep asking.
+        for command in [
+            "sed -n '/<\\/form>/,$p' pastry/index.html | head -20",
+            "sed -n 1,40p a.txt",
+        ] {
+            assert!(is_free(command), "should be free: {command:?}");
+        }
+        for command in ["sed -e 's/a/b/' x", "sed -f s.sed x", "sed -i 's/a/b/' x"] {
+            assert!(!is_free(command), "should ask: {command:?}");
+        }
+    }
+
+    #[test]
     fn the_exact_label_shows_one_short_line() {
         let long = format!("python3 -c \"{}\"", "x".repeat(200));
         let (_, label) = always_for(&long).unwrap();
