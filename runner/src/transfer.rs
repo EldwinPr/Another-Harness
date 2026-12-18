@@ -283,6 +283,8 @@ pub fn merge(db: &Path, file: &Path) -> Result<MergeReport, String> {
         let store = Store::open(db).map_err(|e| format!("cannot open {}: {e}", db.display()))?;
         let backup = back_up(&store.conn, db, "before-merge")?;
         let mut report = copy_in(&store.conn, &copy, Fill::Merge)?;
+        // What arrived is not in the index until it is made again from the messages (issue 56).
+        crate::store_chat_index::rebuild(&store.conn).map_err(|e| e.to_string())?;
         report.backup = Some(backup);
         Ok(report)
     })();
@@ -760,6 +762,12 @@ pub fn wipe(db: &Path) -> Result<PathBuf, String> {
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             |r| r.get::<_, String>(0),
         )?;
+        // The chat index is derived from `messages`: it is not cleared or copied, it is rebuilt
+        // from what comes back (issue 56).
+        let tables: Vec<String> = tables
+            .into_iter()
+            .filter(|t| !crate::store_chat_index::is_index_table(t))
+            .collect();
         let cleared = tables
             .iter()
             .try_for_each(|t| {
@@ -775,6 +783,7 @@ pub fn wipe(db: &Path) -> Result<PathBuf, String> {
         conn.execute_batch("PRAGMA foreign_keys = ON")
             .map_err(sql_err)?;
         copy_in(conn, &fresh, Fill::Restore)?;
+        crate::store_chat_index::rebuild(conn).map_err(|e| e.to_string())?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
         Ok(())
     })();

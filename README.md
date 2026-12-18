@@ -255,9 +255,11 @@ each tool set to ask, run free or be off.
 - **Resume anything.** `/resume`, `/sessions`, or `--resume` for the latest. `/compact` has the
   model summarise a chat and continue in a new one, and does it for you before a message once the
   last request passed 80,000 prompt tokens. The old chat stays saved.
-- **Provider and model are runtime choices.** `/provider`, `/model` and `/models` switch with the
-  next message, and the model you pick is the one the next start uses. Providers are saved in the
-  database; their keys are asked for once.
+- **Provider and model are runtime choices.** `/model` lists every saved provider's models in
+  one searchable list (`model  provider`), and picking a row switches both, so the provider is not
+  a step before the model; `/provider` switches a provider with its own model, and `/models` lists
+  what the provider offers live. The model you pick is the one the next start uses. Providers are
+  saved in the database; their keys are asked for once.
 
 ## Install
 

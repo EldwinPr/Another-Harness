@@ -22,7 +22,7 @@ use crate::providers::ProviderDef;
 use crate::store_prompts::{ACTIVE_MARK, SUMMARY_MARK, earlier_line};
 
 /// The schema version this program writes. It is kept in SQLite's `user_version`.
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 34;
 
 /// How long a write waits for another writer before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -379,6 +379,11 @@ INSERT INTO glossary (id, term, area, definition, project, created_at, updated_a
 DROP TABLE glossary_old;";
 
 /// Issue 40: which API a provider speaks. Every provider so far speaks chat completions.
+/// Issue 56: the chat index, an FTS5 table derived from `messages` (see `store_chat_index.rs`).
+/// The shadow tables FTS5 keeps beside it (`chat_index_config`, `chat_index_content`, ...) are made
+/// by SQLite itself.
+const SCHEMA_V34: &str = "CREATE VIRTUAL TABLE chat_index USING fts5(text, session_id UNINDEXED, seq UNINDEXED, turn UNINDEXED, role UNINDEXED, tokenize = 'porter unicode61');";
+
 const SCHEMA_V18: &str = "ALTER TABLE providers ADD COLUMN api TEXT NOT NULL DEFAULT 'openai' CHECK (api IN ('openai', 'anthropic'));";
 
 const SCHEMA_V7: &str = "UPDATE prompts SET enabled = 0 WHERE type <> 'system';";
@@ -935,6 +940,7 @@ impl Store {
                 tx.execute("DELETE FROM chat_mcp WHERE session_id = ?1", [id])?;
                 tx.execute("DELETE FROM calls WHERE session_id = ?1", [id])?;
                 tx.execute("DELETE FROM messages WHERE session_id = ?1", [id])?;
+                crate::store_chat_index::unindex_session(&tx, id)?;
                 if id != session_id {
                     tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
                 }
@@ -1621,6 +1627,24 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             q(p::SUBAGENT_PROMPT_V31)
         ))?;
     }
+    if version < 34 {
+        // Issue 56: the chat index. It is derived from `messages`, so it is built from them here,
+        // and from then on kept current as messages are saved, a turn fails and a chat is deleted.
+        let tx = conn.unchecked_transaction()?;
+        // Like every step that adds something, it is safe to run against a database that already
+        // has it: a test replays this path, and a half-applied upgrade should not stop the chat.
+        let has_table: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'chat_index'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_table == 0 {
+            tx.execute_batch(SCHEMA_V34)?;
+        }
+        crate::store_chat_index::rebuild(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 34;")?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -1663,6 +1687,9 @@ fn insert_messages<'a>(
                 now
             ],
         )?;
+        // The chat index is derived from these rows (issue 56): it is kept current here, never
+        // read back as a source of truth.
+        crate::store_chat_index::index_message(tx, session_id, seq, i64::from(turn), role, text)?;
     }
     Ok(())
 }
@@ -1737,6 +1764,8 @@ fn mark_failed(tx: &Transaction<'_>, session_id: i64, turn: u32) -> Result<(), S
         "UPDATE messages SET status = 'failed' WHERE session_id = ?1 AND turn = ?2",
         params![session_id, i64::from(turn)],
     )?;
+    // A failed turn is not part of the chat, so it leaves the index with the mark (issue 56).
+    crate::store_chat_index::unindex_turn(tx, session_id, i64::from(turn))?;
     Ok(())
 }
 
@@ -1826,6 +1855,59 @@ mod tests {
                 result: &result,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn the_chat_index_follows_the_messages_a_chat_saves() {
+        let dir = Scratch::new("store-chat-index");
+        let mut store = open(&dir);
+        let router = RouterOptions::default();
+        let id = store.create_session(&new_session(&router, "p")).unwrap();
+        save_answer(
+            &mut store,
+            id,
+            1,
+            "where is the ledger closed",
+            "at the monthly closing turn",
+        );
+        assert_eq!(store.chat_index_rows().unwrap(), 2);
+        let hits = store.search_chats("ledger", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, id);
+        assert_eq!(hits[0].turn, 1);
+
+        // A failed turn is not part of the chat, so its words leave the index with it.
+        save_answer(
+            &mut store,
+            id,
+            2,
+            "a question that failed",
+            "an answer that failed",
+        );
+        assert_eq!(store.chat_index_rows().unwrap(), 4);
+        store.mark_turn_failed(id, 2).unwrap();
+        assert_eq!(store.chat_index_rows().unwrap(), 2);
+        assert!(store.search_chats("failed", 5).unwrap().is_empty());
+
+        // A deleted chat takes its indexed rows with it.
+        store.delete_session(id).unwrap();
+        assert_eq!(store.chat_index_rows().unwrap(), 0);
+        assert!(store.search_chats("ledger", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_chat_index_is_made_again_from_the_saved_messages() {
+        let dir = Scratch::new("store-chat-index-rebuild");
+        let mut store = open(&dir);
+        let router = RouterOptions::default();
+        let id = store.create_session(&new_session(&router, "p")).unwrap();
+        save_answer(&mut store, id, 1, "the ledger is closed", "yes it is");
+        // As an index that was lost would look: the messages are still there.
+        store.conn().execute("DELETE FROM chat_index", []).unwrap();
+        assert_eq!(store.chat_index_rows().unwrap(), 0);
+        assert_eq!(store.rebuild_chat_index().unwrap(), 2);
+        assert_eq!(store.chat_index_rows().unwrap(), 2);
+        assert_eq!(store.search_chats("ledger", 5).unwrap().len(), 1);
     }
 
     #[test]

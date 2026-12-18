@@ -4,6 +4,7 @@
 //! ```text
 //! cd src && ./chat.sh                 # starts on the provider used last, or on none
 //! cd src && ./chat.sh --resume        # continue the most recent saved chat
+//! cd src && ./chat.sh --acp            # no chat: an ACP agent on stdin/stdout, for Paseo and other ACP clients (issue 62)
 //! cd src && ./chat.sh --mcp-serve     # no chat: an MCP server on stdin/stdout: reads, and submit to the owner's inbox (issues 45, 47)
 //! cd src && ./chat.sh --mcp-serve --read-only   # the same, with the read tools alone (issue 47)
 //! cd src && ./chat.sh --mcp-serve --direct   # the same, with tools that write instead of submit (issue 46)
@@ -36,8 +37,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use runner::agent::{Agent, StoreContext};
-use runner::config::{self, ApiStyle, DeciderSpec, Options, Settings};
-use runner::provider::{HttpProvider, NoProvider, Provider, REQUEST_TIMEOUT, router_host};
+use runner::config::{self, DeciderSpec, Options, Settings};
+use runner::provider::{NoProvider, router_host};
 use runner::providers::{Catalog, ProviderDef};
 use runner::repl::{self, Terminal, TerminalApprover};
 use runner::store::Store;
@@ -54,23 +55,6 @@ const ENV_PROVIDER_DIR: &str = "HARNESS_PROVIDER_DIR";
 /// The database file, inside the log directory.
 const DB_FILE: &str = "harness.db";
 
-/// A provider object for a saved provider: the one place that knows which API a `ProviderDef`
-/// speaks. The chat's catalog and the deciders (issue 48) both build through it.
-fn build_provider(def: &ProviderDef) -> Box<dyn Provider> {
-    match def.api {
-        ApiStyle::OpenAi => Box::new(HttpProvider::new(
-            &def.base_url,
-            def.api_key.as_deref(),
-            REQUEST_TIMEOUT,
-        )),
-        ApiStyle::Anthropic => Box::new(runner::anthropic::AnthropicProvider::new(
-            &def.base_url,
-            def.api_key.as_deref(),
-            REQUEST_TIMEOUT,
-        )),
-    }
-}
-
 /// The decider a spec names, built against the providers saved in the database (issue 48). Reads
 /// the database and writes nothing. The error is the reason, and never holds a key.
 fn decider_for(
@@ -83,7 +67,7 @@ fn decider_for(
             db.display()
         )
     })?;
-    runner::decider::resolve(spec, &store, &build_provider)
+    runner::decider::resolve(spec, &store, &runner::providers::build)
 }
 
 /// `--mcp-serve -d`: checks what the child would check (the mode against the database, the decider,
@@ -295,6 +279,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // `--version`: one line and out. ACP clients run `<command> --version` to label the agent
+    // (issue 65); the same line is what a package manager's `--version` prints.
+    if options.version {
+        println!("aharness {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let env = |name: &str| std::env::var(name).ok();
     if let Some(why) = config::renamed_variable(env) {
         eprintln!("{why}");
@@ -347,6 +337,29 @@ fn main() -> ExitCode {
             }
             Err(why) => {
                 eprintln!("mcp: {why}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `--acp` answers an ACP client (Paseo, and anything else speaking the Agent Client Protocol)
+    // over standard input and output, and starts no chat and no screen (issue 62). It needs the
+    // provider saved in the database: an ACP client names no provider on the command line.
+    if options.acp {
+        let db_path = match database_for(&log_dir, &options) {
+            Ok(path) => path,
+            Err(why) => {
+                eprintln!("error: {why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let provider_dir = std::env::var(ENV_PROVIDER_DIR)
+            .ok()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        return match runner::acp::run(&db_path, &log_dir, provider_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("error: {why}");
                 ExitCode::FAILURE
             }
         };
@@ -552,7 +565,7 @@ fn start(
             .ok()
             .filter(|dir| !dir.trim().is_empty())
             .map(std::path::PathBuf::from),
-        build: Box::new(build_provider),
+        build: Box::new(runner::providers::build),
     };
     let store_context = StoreContext {
         cwd: cwd.display().to_string(),
@@ -568,7 +581,7 @@ fn start(
                 .unwrap_or_default();
             Agent::new(
                 settings.model.clone(),
-                build_provider(&ProviderDef {
+                runner::providers::build(&ProviderDef {
                     name: name.clone(),
                     base_url: settings.base_url.clone(),
                     model: settings.model.clone(),

@@ -195,6 +195,6 @@ mod size_guard {
             .iter()
             .map(|s| s.description.len() + s.parameters().len())
             .sum();
-        assert!(total <= 10_300, "the built-in tools are {total} bytes");
+        assert!(total <= 10_500, "the built-in tools are {total} bytes");
     }
 }

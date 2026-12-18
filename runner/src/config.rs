@@ -224,6 +224,9 @@ pub struct Options {
     pub eval_decider: Option<DeciderSpec>,
     /// MCP servers to add before the chat starts (issue 44), in the order given.
     pub mcp: Vec<McpRequest>,
+    /// Run as an ACP agent on standard input and output instead of starting a chat (issue 62):
+    /// Paseo and other ACP clients drive it. Starts no chat and needs no screen.
+    pub acp: bool,
     /// Run one subagent with no terminal UI, print its answer and its chat id, and exit (issue 55).
     pub headless: bool,
     /// With `--headless`: the profile to run under (the selected profile when not given).
@@ -256,6 +259,9 @@ pub struct Options {
     pub space: Option<String>,
     /// List the spaces and exit.
     pub spaces: bool,
+    /// Print the name and version and exit (issue 65). ACP clients ask for it: Paseo runs
+    /// `<command> --version` to show which agent it is talking to.
+    pub version: bool,
 }
 
 /// One `--mcp` or `--mcp-add` on the command line.
@@ -269,8 +275,10 @@ pub enum McpRequest {
 }
 
 /// The options that end the words of `--mcp-add`.
-const OWN_OPTIONS: [&str; 28] = [
+const OWN_OPTIONS: [&str; 30] = [
     "--resume",
+    "--acp",
+    "--version",
     "--serve",
     "--mcp",
     "--mcp-add",
@@ -310,7 +318,10 @@ impl Options {
     /// Reads the command-line arguments (without the program name).
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();
-        let mut args = args.into_iter().peekable();
+        let words: Vec<String> = args.into_iter().collect();
+        // `--version` on its own prints one line and exits, so it goes with nothing else.
+        let only_version = words.len() == 1 && matches!(words[0].as_str(), "--version" | "-V");
+        let mut args = words.into_iter().peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--resume" => options.resume = true,
@@ -330,12 +341,14 @@ impl Options {
                 "--mcp-serve" => options.mcp_serve = true,
                 "--http" => options.http = true,
                 "--auto-accept" => options.auto_accept = true,
+                "--acp" => options.acp = true,
                 "--headless" => options.headless = true,
                 "--with-keys" => options.with_keys = true,
                 "--merge" => options.merge = true,
                 "--wipe" => options.wipe = true,
                 "--with-logs" => options.with_logs = true,
                 "--spaces" => options.spaces = true,
+                "--version" | "-V" => options.version = true,
                 "--export" | "--import" | "--as" | "--confirm" | "--space" => {
                     let value = args
                         .next_if(|next| !next.is_empty() && !next.starts_with("--"))
@@ -441,10 +454,44 @@ impl Options {
                 }
                 other => {
                     return Err(format!(
-                        "unknown option '{other}': the options are --resume, --serve [port], --headless [--profile NAME] [--continue ID] [--json] [--write] TASK, --export FILE [--with-keys], --import FILE (--as NAME | --merge), --wipe [--confirm WORD] [--with-logs], --space NAME, --spaces, --mcp NAME, --mcp-add NAME COMMAND [ARGS] and --mcp-serve [--read-only | --direct | --decider SPEC] [--http | -d] [--port N], --mcp-stop and --eval-decider SPEC"
+                        "unknown option '{other}': the options are --version, --resume, --serve [port], --acp, --headless [--profile NAME] [--continue ID] [--json] [--write] TASK, --export FILE [--with-keys], --import FILE (--as NAME | --merge), --wipe [--confirm WORD] [--with-logs], --space NAME, --spaces, --mcp NAME, --mcp-add NAME COMMAND [ARGS] and --mcp-serve [--read-only | --direct | --decider SPEC] [--http | -d] [--port N], --mcp-stop and --eval-decider SPEC"
                     ));
                 }
             }
+        }
+        // `--acp` is a mode of its own, like `--mcp-serve`: it serves a client and starts no chat,
+        // so nothing that belongs to a chat or to another mode goes with it (issue 62).
+        if options.acp
+            && (options.resume
+                || options.serve.is_some()
+                || options.mcp_serve
+                || options.headless
+                || options.http
+                || options.detach
+                || options.port.is_some()
+                || options.direct
+                || options.read_only
+                || options.decider.is_some()
+                || options.eval_decider.is_some()
+                || options.mcp_stop
+                || options.auto_accept
+                || options.wipe
+                || options.export.is_some()
+                || options.import.is_some()
+                || options.spaces
+                || !options.mcp.is_empty())
+        {
+            return Err(
+                "--acp runs an agent server and starts no chat: it takes no --resume, --serve, --mcp-serve, --headless, data or MCP option"
+                    .to_owned(),
+            );
+        }
+        // `--version` prints one line and exits: it takes nothing else.
+        if options.version && !only_version {
+            return Err(
+                "--version prints the name and version and exits: it takes no other option"
+                    .to_owned(),
+            );
         }
         let data_modes = [
             options.export.is_some(),
@@ -462,6 +509,7 @@ impl Options {
             && (options.resume
                 || options.serve.is_some()
                 || options.mcp_serve
+                || options.acp
                 || options.mcp_stop
                 || options.headless
                 || options.eval_decider.is_some()
@@ -524,6 +572,7 @@ impl Options {
                 || options.eval_decider.is_some()
                 || options.mcp_stop
                 || options.auto_accept
+                || options.acp
                 || !options.mcp.is_empty()
             {
                 return Err(
@@ -535,6 +584,7 @@ impl Options {
             if options.resume
                 || options.serve.is_some()
                 || options.mcp_serve
+                || options.acp
                 || options.http
                 || options.detach
                 || options.direct
@@ -572,6 +622,7 @@ impl Options {
             if options.resume
                 || options.serve.is_some()
                 || options.mcp_serve
+                || options.acp
                 || options.direct
                 || options.read_only
                 || options.decider.is_some()
@@ -850,6 +901,37 @@ mod tests {
         assert_eq!(o.task.join(" "), "find the x");
         // The task may be left to standard input.
         assert!(args(&["--headless"]).unwrap().task.is_empty());
+    }
+
+    #[test]
+    fn version_prints_alone_and_goes_with_nothing_else() {
+        assert!(args(&["--version"]).unwrap().version);
+        assert!(args(&["-V"]).unwrap().version);
+        for list in [&["--version", "--acp"][..], &["--version", "--resume"]] {
+            let why = args(list).unwrap_err();
+            assert!(why.contains("--version"), "{list:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn acp_is_a_mode_of_its_own_and_takes_no_chat_option() {
+        let o = args(&["--acp"]).unwrap();
+        assert!(o.acp && !o.resume && o.serve.is_none() && !o.mcp_serve);
+        // A space is a database to open, so it goes with it.
+        assert!(args(&["--acp", "--space", "old"]).unwrap().acp);
+        for list in [
+            &["--acp", "--resume"][..],
+            &["--acp", "--serve", "9000"],
+            &["--acp", "--mcp-serve"],
+            &["--acp", "--headless", "x"],
+            &["--acp", "--mcp", "rust-docs"],
+            &["--acp", "--http"],
+            &["--acp", "--read-only"],
+            &["--acp", "--wipe", "--confirm", "main"],
+        ] {
+            let why = args(list).unwrap_err();
+            assert!(why.contains("--acp"), "{list:?}: {why}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 // Rust note: a crate can be a library (this file) and a binary (main.rs) at the
 // same time. main.rs then uses the library like any other user would.
+pub mod acp;
 pub mod agent;
 pub mod anthropic;
 pub mod attach;
@@ -39,6 +40,7 @@ pub mod sessions_ui;
 pub mod skills_ui;
 pub mod store;
 pub mod store_buffer;
+pub mod store_chat_index;
 pub mod store_context;
 pub mod store_glossary;
 pub mod store_gotchas;

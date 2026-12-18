@@ -66,7 +66,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show this list"),
     (
         "/model",
-        "show the model in use (a menu of its provider's models in a terminal)",
+        "show the model in use (a menu of every provider's models in a terminal; the provider comes with it)",
     ),
     (
         "/model <name>",
@@ -78,7 +78,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/provider",
-        "list the providers (a menu in a terminal: provider, then model)",
+        "list the providers (a menu in a terminal: the provider switches with its own model)",
     ),
     (
         "/provider config",

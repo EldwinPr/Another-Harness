@@ -34,6 +34,24 @@ pub struct ProviderDef {
     pub api: ApiStyle,
 }
 
+/// The object that talks to one provider: the one place that knows which API a `ProviderDef`
+/// speaks. The chat's catalog, the ACP agent (issue 62) and the deciders all build through it.
+pub fn build(def: &ProviderDef) -> Box<dyn Provider> {
+    use crate::provider::{HttpProvider, REQUEST_TIMEOUT};
+    match def.api {
+        ApiStyle::OpenAi => Box::new(HttpProvider::new(
+            &def.base_url,
+            def.api_key.as_deref(),
+            REQUEST_TIMEOUT,
+        )),
+        ApiStyle::Anthropic => Box::new(crate::anthropic::AnthropicProvider::new(
+            &def.base_url,
+            def.api_key.as_deref(),
+            REQUEST_TIMEOUT,
+        )),
+    }
+}
+
 /// Where a provider is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

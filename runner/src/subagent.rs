@@ -101,6 +101,7 @@ pub fn tools(cwd: &Path, db: &Path, cancel: &Cancel, kit: &Kit) -> Vec<Box<dyn T
     }
     list.push(glossary_lookup_tool(db, cwd.display().to_string()));
     list.extend(context_read_tool(db, cwd.display().to_string()));
+    list.push(crate::tools::search_chats_tool(db));
     list.push(Box::new(WriteNote::new(&cwd)));
     if let Some(allow) = &kit.allow {
         list.retain(|t| allow.contains(&t.spec().name));
@@ -181,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_has_six_tools_and_cannot_change_the_project() {
+    fn a_reader_has_seven_tools_and_cannot_change_the_project() {
         let dir = crate::tools::testutil::Scratch::new("subagent-tools");
         let list = tools(
             dir.path(),
@@ -198,6 +199,7 @@ mod tests {
                 "find",
                 "bash",
                 "glossary",
+                "search_chats",
                 "write_note"
             ]
         );
@@ -215,7 +217,7 @@ mod tests {
         let ran = bash.run(r#"{"command":"cat a.txt"}"#);
         assert!(ran.contains("hello"), "{ran}");
         // The one thing it can write is a note.
-        let saved = list[5].run(r#"{"name":"n.md","content":"x"}"#);
+        let saved = list[6].run(r#"{"name":"n.md","content":"x"}"#);
         assert!(saved.starts_with("saved .Aharness/tmp/n.md"), "{saved}");
     }
 
@@ -241,6 +243,7 @@ mod tests {
                 "delete_file",
                 "bash",
                 "glossary",
+                "search_chats",
                 "write_note"
             ]
         );

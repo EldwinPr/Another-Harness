@@ -98,6 +98,12 @@ pub fn load(conn: &Connection) -> Result<Schema, StoreError> {
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<_, _>>()?
     };
+    // The chat index and the shadow tables FTS5 keeps beside it are derived from `messages`, not
+    // something a person reads here (issue 56).
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| !crate::store_chat_index::is_index_table(name))
+        .collect();
     let mut schema = Schema::default();
     for name in &names {
         let table = quote(name);

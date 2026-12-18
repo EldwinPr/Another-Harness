@@ -8,6 +8,7 @@
 //! to the model.
 
 mod bash;
+mod chat_search;
 mod child_env;
 mod commands;
 mod context;
@@ -33,6 +34,7 @@ use std::rc::Rc;
 use kernel::ToolSpec;
 
 pub use bash::{Bash, DEFAULT_TIMEOUT, kill_group};
+pub use chat_search::search_chats_tool;
 pub use child_env::{is_secret_name, scrub};
 pub use commands::{FREE_COMMANDS, always_for, is_free, is_looking};
 pub use context::{context_read_tool, context_tools, kinds_text};
@@ -125,6 +127,8 @@ pub fn chat_tools(
         Rc::clone(&approver),
         Rc::clone(&approval),
     ));
+    // What earlier saved chats said (issue 56). Read-only, so it never asks.
+    tools.push(search_chats_tool(db));
     // The owner's MCP servers: the model may set them up, and the owner is asked for every change.
     tools.push(mcp_config_tool(
         db,

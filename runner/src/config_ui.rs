@@ -1,27 +1,30 @@
-//! The menus behind `/provider`, `/model` and `/provider config` (issue 11).
+//! The menus behind `/provider`, `/model` and `/provider config` (issues 11, 64).
 //!
 //! Each function is one screen of the owner's layout:
 //!
 //! ```text
-//! /provider config   providers, "+ add new"
+//! /provider config   providers, "+ add new"        (provider-first, deliberately)
 //!   a provider       refresh | models | edit | delete
 //!     models         models, "+ add another"
 //!       a model      test | edit | delete
-//! /provider          providers -> that provider's models -> switch
-//! /model             the current provider's models -> switch
+//! /model             every saved provider's models, one list -> switch both
+//! /provider          providers -> switch, with that provider's own model
 //! ```
 //!
-//! Esc goes back one screen. Every function needs menus switched on
-//! ([`Terminal::menus_enabled`]); the callers fall back to plain output otherwise.
+//! `/model` is one flat list (issue 64) because a model belongs to a provider, so the provider
+//! can come with the choice instead of being a step before it; the menu's search reads the
+//! detail line too, so typing a provider's name narrows the list to it. Esc leaves a screen.
+//! Every function needs menus switched on ([`Terminal::menus_enabled`]); the callers fall back to
+//! plain output otherwise.
 
 use std::io::{BufRead, Write};
 
 use crate::agent::Agent;
 use crate::config::ApiStyle;
 use crate::menu::MenuItem;
-use crate::provider::{CHOOSE_A_PROVIDER, router_host};
+use crate::provider::router_host;
 use crate::providers::{self, Listed, ProviderDef, Source};
-use crate::repl::{Shared, report_model_switch, report_switch, say_line};
+use crate::repl::{Shared, report_switch, say_line};
 use crate::store_models::{Deleted, StoredModel};
 
 fn host_of(def: &ProviderDef) -> String {
@@ -74,6 +77,75 @@ fn model_rows(
             MenuItem::new(&m.display_name).with_detail(notes.join(", "))
         })
         .collect()
+}
+
+/// One row of the flat `/model` list: a stored model of one saved provider (issue 64).
+#[derive(Debug)]
+struct ModelChoice {
+    provider: String,
+    model_id: String,
+}
+
+/// Every stored model of every **saved** provider, in one list, ordered by provider and then the
+/// way the store orders a provider's own models. A provider file is not in it: its model is only
+/// reachable with `/provider <name>` or `/model <name>`.
+fn all_model_choices(agent: &mut Agent) -> Result<Vec<ModelChoice>, String> {
+    let listed: Vec<Listed> = agent
+        .providers()?
+        .into_iter()
+        .filter(|l| l.source == Source::Saved && l.def.is_ok())
+        .collect();
+    let store = agent.store_mut()?;
+    let mut choices = Vec::new();
+    for entry in &listed {
+        let models = store.models_of(&entry.name).map_err(|e| e.to_string())?;
+        for model in models {
+            choices.push(ModelChoice {
+                provider: entry.name.clone(),
+                model_id: model.model_id,
+            });
+        }
+    }
+    Ok(choices)
+}
+
+/// The rows of the flat `/model` list: the model, then the provider it belongs to and its marks.
+fn choice_rows(
+    agent: &Agent,
+    choices: &[ModelChoice],
+    defaults: &[(String, String)],
+) -> Vec<MenuItem> {
+    let current_provider = agent.target().name.clone();
+    choices
+        .iter()
+        .map(|choice| {
+            let mut notes = vec![choice.provider.clone()];
+            if defaults
+                .iter()
+                .any(|(p, m)| p == &choice.provider && m == &choice.model_id)
+            {
+                notes.push("default".to_owned());
+            }
+            if choice.provider == current_provider && choice.model_id == agent.model() {
+                notes.push("in use".to_owned());
+            }
+            MenuItem::new(&choice.model_id).with_detail(notes.join(", "))
+        })
+        .collect()
+}
+
+/// Each saved provider's default model, for the marks in the flat list.
+fn defaults_of(agent: &Agent) -> Vec<(String, String)> {
+    let mut defaults = Vec::new();
+    for entry in agent.providers().unwrap_or_default() {
+        if entry.source != Source::Saved {
+            continue;
+        }
+        if let Ok(def) = entry.def {
+            defaults.push((entry.name.clone(), def.model));
+        }
+    }
+    defaults
 }
 
 fn pick<R: BufRead, W: Write>(
@@ -150,63 +222,48 @@ pub fn provider_menu<R: BufRead, W: Write>(agent: &mut Agent, term: &Shared<R, W
             );
             continue;
         }
-        // A saved provider's stored models; a provider file or an empty list switches at once.
-        let models = if entry.source == Source::Saved {
-            stored_models(agent, term, &name).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if models.is_empty() {
-            let switched = agent.switch_provider(&name);
-            return report_switch(agent, term, switched);
-        }
-        let default = entry.def.as_ref().ok().map(|d| d.model.clone());
-        let in_use = (name == agent.target().name).then(|| agent.model().to_owned());
-        let rows = model_rows(&models, in_use.as_deref(), default.as_deref());
-        match pick(term, &format!("models of {name}"), &rows) {
-            None => {} // back to the provider list
-            Some(model) => {
-                let switched = agent.switch_provider_with(&name, Some(&models[model].model_id));
-                return report_switch(agent, term, switched);
-            }
-        }
+        // One step (issue 64): the provider switches with its own default model. A model of
+        // another provider is one row away in /model.
+        let switched = agent.switch_provider(&name);
+        return report_switch(agent, term, switched);
     }
 }
 
-/// `/model`: pick one of the current provider's stored models.
+/// `/model`: every provider's stored models in one list (issue 64). The provider comes with the
+/// model, so a model of another provider is one row away; typing filters on the model and the
+/// provider both.
 pub fn model_menu<R: BufRead, W: Write>(agent: &mut Agent, term: &Shared<R, W>) {
     let style = term.borrow().style();
-    if !agent.ready() {
-        return say_line(term, &style.yellow(CHOOSE_A_PROVIDER));
-    }
-    let provider = agent.target().name.clone();
-    let models = match agent
-        .store_mut()
-        .and_then(|s| s.models_of(&provider).map_err(|e| e.to_string()))
-    {
-        Ok(models) => models,
-        Err(_) => {
-            return say_line(
-                term,
-                &style.yellow(&format!(
-                    "{provider} is not a saved provider, so it has no stored models; use /model <name>"
-                )),
-            );
-        }
+    let choices = match all_model_choices(agent) {
+        Ok(choices) => choices,
+        Err(why) => return say_line(term, &style.yellow(&why)),
     };
-    if models.is_empty() {
+    if choices.is_empty() {
         return say_line(
             term,
-            &style.yellow(&format!(
-                "no models stored for {provider}: use /provider config, then refresh, or /model <name>"
-            )),
+            &style.yellow(
+                "no models stored yet: /provider config, a provider, refresh; or /model <name>",
+            ),
         );
     }
-    let rows = model_rows(&models, Some(agent.model()), None);
-    if let Some(chosen) = pick(term, &format!("models of {provider}"), &rows) {
-        let switched = agent.switch_model(&models[chosen].model_id);
-        report_model_switch(agent, term, switched);
+    let defaults = defaults_of(agent);
+    let rows = choice_rows(agent, &choices, &defaults);
+    let Some(chosen) = pick(
+        term,
+        "models: Enter switches, Esc leaves, type to search",
+        &rows,
+    ) else {
+        return;
+    };
+    let choice = &choices[chosen];
+    if choice.provider == agent.target().name && choice.model_id == agent.model() {
+        return say_line(
+            term,
+            &style.yellow(&format!("already using {}", choice.model_id)),
+        );
     }
+    let switched = agent.switch_provider_with(&choice.provider, Some(&choice.model_id));
+    report_switch(agent, term, switched);
 }
 
 /// `/provider config`: the provider manager.
@@ -742,33 +799,35 @@ mod tests {
     }
 
     #[test]
-    fn provider_menu_switches_to_the_provider_and_the_model_chosen() {
+    fn provider_menu_switches_to_the_provider_in_one_step_with_its_own_model() {
         let dir = Scratch::new("ui-provider-switch");
-        let typed = keys(&[DOWN, ENTER, ENTER]);
+        let typed = keys(&[DOWN, ENTER]);
         let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
         two_providers(&mut agent);
         provider_menu(&mut agent, &term);
         assert_eq!(agent.target().name, "b");
-        assert_eq!(agent.model(), "b-two");
+        assert_eq!(
+            agent.model(),
+            "bm",
+            "the provider's own model, not another one"
+        );
         let out = screen(&term);
         assert!(out.contains("providers"), "{out}");
-        assert!(out.contains("models of b"), "{out}");
+        assert!(!out.contains("models of b"), "no second screen: {out}");
         assert!(out.contains("now using b"), "{out}");
     }
 
     #[test]
-    fn escape_goes_back_one_screen_at_a_time_and_changes_nothing() {
+    fn escape_leaves_the_model_and_provider_menus_without_changing_anything() {
         let dir = Scratch::new("ui-escape");
-        // a -> its models -> Esc -> providers -> Esc -> out.
-        let typed = keys(&[ENTER, ESC, ESC]);
+        let typed = keys(&[ESC, ESC]);
         let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
         two_providers(&mut agent);
         provider_menu(&mut agent, &term);
+        model_menu(&mut agent, &term);
         assert_eq!(agent.target().name, "test");
         assert_eq!(agent.model(), "m");
-        let out = screen(&term);
-        assert!(out.contains("models of a"), "{out}");
-        assert!(!out.contains("now using"), "{out}");
+        assert!(!screen(&term).contains("now using"));
     }
 
     #[test]
@@ -792,29 +851,85 @@ mod tests {
     }
 
     #[test]
-    fn model_menu_switches_among_the_current_providers_models() {
+    fn model_menu_lists_every_providers_models_and_switches_both() {
         let dir = Scratch::new("ui-model");
-        let typed = keys(&[ENTER]);
+        // Rows are ordered by provider: a/am, then b/b-two, b/bm. The third row is b's own model.
+        let typed = keys(&[DOWN, DOWN, ENTER]);
         let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
         two_providers(&mut agent);
-        // The start provider is not a saved one: say so, read no keys.
         model_menu(&mut agent, &term);
-        assert!(screen(&term).contains("is not a saved provider"));
-        agent.switch_provider("b").unwrap();
-        model_menu(&mut agent, &term);
-        assert_eq!(agent.model(), "b-two");
-        assert!(screen(&term).contains("model is now b-two"));
+        assert_eq!(agent.target().name, "b");
+        assert_eq!(agent.model(), "bm");
+        let out = screen(&term);
+        assert!(out.contains("am"), "every provider's models: {out}");
+        assert!(out.contains("b-two"), "{out}");
+        assert!(out.contains("with model bm"), "{out}");
     }
 
     #[test]
-    fn model_menu_without_a_provider_says_to_choose_one() {
-        let dir = Scratch::new("ui-model-none");
-        let term = Terminal::shared_styled(Cursor::new(Vec::new()), Vec::new(), Style::plain());
-        term.borrow_mut().enable_menus(false);
-        let log = TurnLog::create(&dir.path().join("logs")).unwrap();
-        let mut agent = Agent::new("", Box::new(crate::provider::NoProvider), Vec::new(), log);
+    fn the_model_list_marks_the_row_in_use_and_says_already_using() {
+        let dir = Scratch::new("ui-model-in-use");
+        let typed = keys(&[DOWN, DOWN, ENTER, DOWN, DOWN, ENTER]);
+        let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
+        two_providers(&mut agent);
         model_menu(&mut agent, &term);
-        assert!(screen(&term).contains(CHOOSE_A_PROVIDER));
+        assert_eq!(agent.model(), "bm");
+        // The same row again: nothing is switched, and no cache warning is printed.
+        model_menu(&mut agent, &term);
+        assert_eq!(agent.model(), "bm");
+        let out = screen(&term);
+        assert!(out.contains("already using bm"), "{out}");
+        assert_eq!(
+            out.matches("router's cache starts over").count(),
+            1,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_provider_file_is_not_in_the_model_list_but_its_models_are_reachable() {
+        let dir = Scratch::new("ui-model-file");
+        // A provider file: listed, but not saved, so it has no stored models of its own.
+        std::fs::create_dir_all(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers").join("file.provider"),
+            "HARNESS_BASE_URL=http://file.example/v1\nHARNESS_MODEL=fm\n",
+        )
+        .unwrap();
+        let (mut agent, term) = rig(&dir, &keys(&[ENTER]), Ok(vec![]));
+        two_providers(&mut agent);
+        let file_rows = all_model_choices(&mut agent).unwrap();
+        assert!(
+            file_rows.iter().all(|c| c.provider != "file"),
+            "a provider file is not in the flat list: {file_rows:?}"
+        );
+        // The flat list still switches across the saved providers, with no provider chosen first.
+        model_menu(&mut agent, &term);
+        assert_eq!(agent.target().name, "a");
+        assert_eq!(agent.model(), "am");
+    }
+
+    #[test]
+    fn typing_a_provider_name_narrows_the_model_list_to_it() {
+        let dir = Scratch::new("ui-model-search-provider");
+        let typed = keys(&["b", ENTER]);
+        let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
+        two_providers(&mut agent);
+        model_menu(&mut agent, &term);
+        assert_eq!(agent.target().name, "b");
+        assert_eq!(agent.model(), "b-two", "the first row of provider b");
+    }
+
+    #[test]
+    fn model_menu_with_no_stored_models_says_where_to_add_them() {
+        let dir = Scratch::new("ui-model-none");
+        let (mut agent, term) = rig(&dir, "", Ok(vec![]));
+        model_menu(&mut agent, &term);
+        assert!(
+            screen(&term).contains("no models stored yet: /provider config"),
+            "{}",
+            screen(&term)
+        );
     }
 
     #[test]
@@ -1267,27 +1382,24 @@ mod tests {
     fn the_up_key_wraps_to_the_last_row() {
         let dir = Scratch::new("ui-up");
         // Up from the first provider wraps to the last one, b.
-        let typed = keys(&[UP, ENTER, ENTER]);
-        // (b's models sort as b-two, bm: the first is chosen.)
+        let typed = keys(&[UP, ENTER]);
         let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
         two_providers(&mut agent);
         provider_menu(&mut agent, &term);
         assert_eq!(agent.target().name, "b");
-        assert_eq!(agent.model(), "b-two");
     }
 
     #[test]
-    fn typing_searches_the_model_lists_in_model_and_provider() {
+    fn typing_searches_the_one_model_list_and_ignores_case() {
         let dir = Scratch::new("ui-search");
         let models: Vec<String> = (0..40).map(|i| format!("vendor/model-{i:02}")).collect();
-        let typed = keys(&["model-37", ENTER, ENTER, "MODEL-05", ENTER]);
+        let typed = keys(&["model-37", ENTER, "MODEL-05", ENTER]);
         let (mut agent, term) = rig(&dir, &typed, Ok(vec![]));
         agent.add_provider(def("a", "am")).unwrap();
         for id in &models {
             agent.store_mut().unwrap().add_model("a", id, id).unwrap();
         }
-        agent.switch_provider("a").unwrap();
-        // /model: type "model-37", Enter picks the one row left.
+        // One list, forty rows: typing leaves the one asked for.
         model_menu(&mut agent, &term);
         assert_eq!(agent.model(), "vendor/model-37");
         assert!(
@@ -1295,8 +1407,7 @@ mod tests {
             "{}",
             screen(&term)
         );
-        // /provider: provider, then search its models, then pick.
-        provider_menu(&mut agent, &term);
+        model_menu(&mut agent, &term);
         assert_eq!(agent.model(), "vendor/model-05", "search ignores case");
     }
 }
